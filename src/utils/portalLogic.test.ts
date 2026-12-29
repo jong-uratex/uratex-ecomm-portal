@@ -26,12 +26,14 @@ import {
   getStockHealth,
 } from './portalLogic';
 import {
+  createInitialPortalState,
   INITIAL_CUSTOMER_NOTES,
   INITIAL_INQUIRIES,
   INITIAL_INVENTORY,
   INITIAL_ORDERS,
   INITIAL_RMA_CLAIMS,
 } from '../data/seedData';
+import { addSampleData, countSampleData, removeSampleData } from './storage';
 
 test('getStockHealth classifies Out of Stock, Low Stock, and In Stock accurately', () => {
   assert.equal(getStockHealth({ onHand: 0, reorderPoint: 10 }), 'Out of Stock');
@@ -203,4 +205,46 @@ test('escapeCsvCell neutralizes spreadsheet formula injection', () => {
   assert.equal(escapeCsvCell('Hello "World"'), '"Hello ""World"""');
   const csv = buildCsvDocument(['Order', 'Note'], [['#URX-1', '+cmd|calc']]);
   assert.ok(csv.includes('"\'+cmd|calc"'));
+});
+
+test('sample data helpers remove only sample rows and re-add without duplicates', () => {
+  const initial = createInitialPortalState();
+  const withLiveOrder = {
+    ...initial,
+    orders: [
+      { ...initial.orders[0], id: '#LIVE-9001', source: 'shopify' as const },
+      ...initial.orders,
+    ],
+    cannedReplies: [
+      ...initial.cannedReplies,
+      {
+        id: 'tpl-custom-1',
+        title: 'Custom Reply',
+        category: 'Order Tracking' as const,
+        body: 'Custom team message',
+      },
+    ],
+  };
+
+  const beforeSummary = countSampleData(withLiveOrder);
+  assert.equal(beforeSummary.missing, 0);
+  assert.equal(beforeSummary.orders, initial.orders.length);
+
+  const cleared = removeSampleData(withLiveOrder);
+  assert.equal(countSampleData(cleared).total, 0);
+  assert.equal(cleared.orders.length, 1);
+  assert.equal(cleared.orders[0].id, '#LIVE-9001');
+  assert.equal(cleared.cannedReplies.length, 1);
+  assert.equal(cleared.cannedReplies[0].id, 'tpl-custom-1');
+  assert.equal(cleared.inventory.length, 0);
+
+  const readded = addSampleData(cleared);
+  assert.equal(countSampleData(readded).missing, 0);
+  assert.equal(readded.orders.length, initial.orders.length + 1);
+  assert.equal(readded.cannedReplies.length, initial.cannedReplies.length + 1);
+
+  // Calling addSampleData a second time does not duplicate rows
+  const readdedAgain = addSampleData(readded);
+  assert.equal(readdedAgain.orders.length, readded.orders.length);
+  assert.equal(readdedAgain.inventory.length, readded.inventory.length);
 });

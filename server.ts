@@ -729,7 +729,7 @@ function createApp() {
         apiVersion: config.apiVersion,
         webhookSecretConfigured: Boolean(config.webhookSecret),
         message:
-          'SHOPIFY_ADMIN_ACCESS_TOKEN is not configured yet. Operating in persistent local workspace mode with full order management and sync-ready endpoints.',
+          'No Shopify Admin API access token is stored yet. Generate one in Settings after installing the app on your store (or set SHOPIFY_ADMIN_ACCESS_TOKEN in server environment variables).',
       });
       return;
     }

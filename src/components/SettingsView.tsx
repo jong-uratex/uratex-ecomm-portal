@@ -1,5 +1,5 @@
 import { FormEvent, useEffect, useState } from 'react';
-import { Eye, EyeOff, KeyRound, RefreshCw, RotateCcw, Save, Trash2 } from 'lucide-react';
+import { Database, Eye, EyeOff, KeyRound, RefreshCw, RotateCcw, Save, Trash2 } from 'lucide-react';
 import { STORE_DOMAIN } from '../data/seedData';
 import {
   CannedReply,
@@ -9,6 +9,7 @@ import {
   WebhookEventSummary,
 } from '../types/portal';
 import { formatDateTime } from '../utils/portalLogic';
+import { SampleDataSummary } from '../utils/storage';
 
 interface SettingsViewProps {
   shopifyStatus: ShopifyStatusResponse | null;
@@ -30,6 +31,9 @@ interface SettingsViewProps {
   onSyncShopify: () => Promise<void>;
   onAddCannedReply: (title: string, category: InquiryCategory, body: string) => void;
   onDeleteCannedReply: (id: string) => void;
+  sampleDataSummary: SampleDataSummary;
+  onAddSampleData: () => void;
+  onRemoveSampleData: () => void;
   onResetWorkspace: () => void;
   canManageCredentials?: boolean;
   canResetWorkspace?: boolean;
@@ -50,6 +54,9 @@ export function SettingsView({
   onSyncShopify,
   onAddCannedReply,
   onDeleteCannedReply,
+  sampleDataSummary,
+  onAddSampleData,
+  onRemoveSampleData,
   onResetWorkspace,
   canManageCredentials = true,
   canResetWorkspace = true,
@@ -67,6 +74,7 @@ export function SettingsView({
   const [title, setTitle] = useState('');
   const [category, setCategory] = useState<InquiryCategory>('Order Tracking');
   const [body, setBody] = useState('');
+  const [confirmRemoveSample, setConfirmRemoveSample] = useState(false);
   const [confirmReset, setConfirmReset] = useState(false);
 
   useEffect(() => {
@@ -608,43 +616,112 @@ export function SettingsView({
 
       {/* Workspace Data Management (Admin only) */}
       {canResetWorkspace && (
-      <section className="bg-white border border-slate-200 rounded-lg p-6 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
-        <div>
-          <h2 className="text-base font-semibold text-slate-900">Reset local workspace data</h2>
-          <p className="text-xs text-slate-500 mt-0.5">
-            Restore sample Uratex Philippines orders, tickets, RMA claims, transfers, and inventory counts.
-          </p>
+      <section className="bg-white border border-slate-200 rounded-lg p-6 space-y-4">
+        <div className="flex flex-col sm:flex-row sm:items-start justify-between gap-4">
+          <div className="space-y-1">
+            <h2 className="text-base font-semibold text-slate-900">Sample & workspace data</h2>
+            <p className="text-xs text-slate-500">
+              {sampleDataSummary.total > 0
+                ? `${sampleDataSummary.orders} sample orders, ${sampleDataSummary.inquiries} tickets, ${sampleDataSummary.inventory} SKUs, and ${sampleDataSummary.rmaClaims} RMA claims currently loaded. Live Shopify orders and custom records are never removed.`
+                : 'No sample data is currently loaded. Add sample Uratex records anytime for training or testing.'}
+            </p>
+          </div>
+          <span
+            className={`text-xs font-semibold whitespace-nowrap ${
+              sampleDataSummary.total > 0 ? 'text-[#0B3B8C]' : 'text-slate-500'
+            }`}
+          >
+            {sampleDataSummary.total > 0
+              ? `${sampleDataSummary.total} sample records`
+              : 'Sample data cleared'}
+          </span>
         </div>
-        {confirmReset ? (
-          <div className="flex items-center gap-2 shrink-0">
+
+        <div className="flex flex-wrap items-center justify-between gap-3 pt-2 border-t border-slate-100">
+          <div className="flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              disabled={sampleDataSummary.missing === 0}
+              onClick={() => {
+                setConfirmRemoveSample(false);
+                onAddSampleData();
+              }}
+              className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium text-white bg-[#0B3B8C] hover:bg-[#082B66] disabled:opacity-50 rounded-lg whitespace-nowrap"
+            >
+              <Database className="w-3.5 h-3.5" />
+              {sampleDataSummary.missing === 0 ? 'All sample data loaded' : 'Add sample data'}
+            </button>
+
+            {confirmRemoveSample ? (
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => {
+                    onRemoveSampleData();
+                    setConfirmRemoveSample(false);
+                  }}
+                  className="px-3.5 py-2 text-xs font-medium text-white bg-rose-700 rounded-lg hover:bg-rose-800 whitespace-nowrap"
+                >
+                  Confirm remove
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setConfirmRemoveSample(false)}
+                  className="px-3 py-2 text-xs font-medium text-slate-700 hover:bg-slate-100 rounded-lg"
+                >
+                  Cancel
+                </button>
+              </div>
+            ) : (
+              <button
+                type="button"
+                disabled={sampleDataSummary.total === 0}
+                onClick={() => {
+                  setConfirmReset(false);
+                  setConfirmRemoveSample(true);
+                }}
+                className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium text-rose-700 border border-rose-200 bg-rose-50 hover:bg-rose-100 disabled:opacity-50 rounded-lg whitespace-nowrap"
+              >
+                <Trash2 className="w-3.5 h-3.5" />
+                Remove sample data
+              </button>
+            )}
+          </div>
+
+          {confirmReset ? (
+            <div className="flex items-center gap-2 shrink-0">
+              <button
+                type="button"
+                onClick={() => {
+                  onResetWorkspace();
+                  setConfirmReset(false);
+                }}
+                className="px-3.5 py-2 text-xs font-medium text-white bg-slate-900 rounded-lg hover:bg-slate-800 whitespace-nowrap"
+              >
+                Confirm reset
+              </button>
+              <button
+                type="button"
+                onClick={() => setConfirmReset(false)}
+                className="px-3 py-2 text-xs font-medium text-slate-700 hover:bg-slate-100 rounded-lg"
+              >
+                Cancel
+              </button>
+            </div>
+          ) : (
             <button
               type="button"
               onClick={() => {
-                onResetWorkspace();
-                setConfirmReset(false);
+                setConfirmRemoveSample(false);
+                setConfirmReset(true);
               }}
-              className="px-3.5 py-2 text-xs font-medium text-white bg-rose-700 rounded-lg hover:bg-rose-800"
+              className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium text-slate-600 border border-slate-200 bg-white hover:bg-slate-50 rounded-lg whitespace-nowrap shrink-0"
             >
-              Confirm reset
+              <RotateCcw className="w-3.5 h-3.5" />
+              Reset demo data
             </button>
-            <button
-              type="button"
-              onClick={() => setConfirmReset(false)}
-              className="px-3 py-2 text-xs font-medium text-slate-700 hover:bg-slate-100 rounded-lg"
-            >
-              Cancel
-            </button>
-          </div>
-        ) : (
-          <button
-            type="button"
-            onClick={() => setConfirmReset(true)}
-            className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium text-rose-700 border border-rose-200 bg-rose-50 hover:bg-rose-100 rounded-lg whitespace-nowrap shrink-0"
-          >
-            <RotateCcw className="w-3.5 h-3.5" />
-            Reset demo data
-          </button>
-        )}
+          )}
+        </div>
       </section>
       )}
     </div>

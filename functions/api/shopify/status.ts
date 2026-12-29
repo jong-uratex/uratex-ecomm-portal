@@ -17,8 +17,9 @@ export const onRequestGet = async (context: CfPagesContext) => {
       mode: 'local-workspace',
       storeDomain: config.storeDomain,
       apiVersion: config.apiVersion,
+      webhookSecretConfigured: Boolean(config.webhookSecret),
       message:
-        'SHOPIFY_ADMIN_ACCESS_TOKEN is not configured yet. Operating in persistent local workspace mode with full order management and sync-ready endpoints.',
+        'No Shopify Admin API access token is stored yet. Generate one in Settings after installing the app on your store (or set SHOPIFY_ADMIN_ACCESS_TOKEN in Cloudflare Secrets).',
     });
   }
 
@@ -31,6 +32,7 @@ export const onRequestGet = async (context: CfPagesContext) => {
         mode: 'error',
         storeDomain: config.storeDomain,
         apiVersion: config.apiVersion,
+        webhookSecretConfigured: Boolean(config.webhookSecret),
         message: result.error || 'Unable to verify Shopify Admin API connection.',
       },
       result.status >= 400 && result.status < 600 ? 502 : 500
@@ -44,6 +46,7 @@ export const onRequestGet = async (context: CfPagesContext) => {
     mode: 'live',
     storeDomain: config.storeDomain,
     apiVersion: config.apiVersion,
+    webhookSecretConfigured: Boolean(config.webhookSecret),
     shopName: String(shopData.name || 'Uratex Philippines'),
     currency: String(shopData.currency || 'PHP'),
     timezone: String(shopData.iana_timezone || 'Asia/Manila'),

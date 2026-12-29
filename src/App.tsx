@@ -57,8 +57,11 @@ import {
   triggerShopifySync,
 } from './utils/shopifyApi';
 import {
+  addSampleData,
+  countSampleData,
   hydratePortalState,
   loadPortalState,
+  removeSampleData,
   resetPortalState,
   savePortalState,
 } from './utils/storage';
@@ -977,6 +980,20 @@ export default function App() {
     }));
   }, []);
 
+  const sampleDataSummary = useMemo(() => countSampleData(portalState), [portalState]);
+
+  const handleRemoveSampleData = useCallback(() => {
+    setPortalState((prev) => removeSampleData(prev));
+    setSelectedOrderId(null);
+    setSelectedTicketId(null);
+    notify('Sample data removed. Live Shopify orders and custom records were kept.');
+  }, [notify]);
+
+  const handleAddSampleData = useCallback(() => {
+    setPortalState((prev) => addSampleData(prev));
+    notify('Sample Uratex Philippines data added to workspace.');
+  }, [notify]);
+
   const handleResetWorkspace = useCallback(() => {
     const fresh = resetPortalState();
     setPortalState(fresh);
@@ -1151,6 +1168,9 @@ export default function App() {
           onSyncShopify={handleSyncShopify}
           onAddCannedReply={handleAddCannedReply}
           onDeleteCannedReply={handleDeleteCannedReply}
+          sampleDataSummary={sampleDataSummary}
+          onAddSampleData={handleAddSampleData}
+          onRemoveSampleData={handleRemoveSampleData}
           onResetWorkspace={handleResetWorkspace}
           canManageCredentials={hasPermission(currentUser.role, 'shopify:credentials')}
           canResetWorkspace={hasPermission(currentUser.role, 'workspace:reset')}
