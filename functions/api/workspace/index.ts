@@ -1,11 +1,36 @@
 import { requireAuth } from '../../_shared/auth';
-import { CfPagesContext, jsonResponse } from '../../_shared/shopify';
+import { CfPagesContext, D1Database, D1PreparedStatement, jsonResponse } from '../../_shared/shopify';
+import {
+  chunkRecordsByJsonBytes,
+  DEFAULT_MAX_CHUNK_BYTES,
+  findStaleChunkIds,
+  INLINE_INVENTORY_BYTES_THRESHOLD,
+  INLINE_ORDER_BYTES_THRESHOLD,
+  INVENTORY_CHUNK_PREFIX,
+  MAX_INVENTORY_CHUNKS,
+  MAX_ORDER_CHUNKS,
+  mergeChunkRows,
+  ORDER_CHUNK_PREFIX,
+  WORKSPACE_ROW_ID,
+} from '../../_shared/workspaceChunks';
 
-const WORKSPACE_ROW_ID = 'primary';
-const ORDER_CHUNK_PREFIX = 'orders_chunk_';
-const INLINE_ORDER_THRESHOLD = 100;
-const ORDERS_PER_CHUNK = 100;
-const MAX_CHUNKS = 100; // Up to 10,000 orders safely inside existing table
+const D1_BATCH_SIZE = 8;
+
+async function runStatementsInBatches(
+  db: D1Database,
+  statements: D1PreparedStatement[]
+): Promise<void> {
+  if (statements.length === 0) return;
+  if (typeof db.batch === 'function') {
+    for (let i = 0; i < statements.length; i += D1_BATCH_SIZE) {
+      await db.batch(statements.slice(i, i + D1_BATCH_SIZE));
+    }
+    return;
+  }
+  for (const stmt of statements) {
+    await stmt.run();
+  }
+}
 
 export const onRequestGet = async (context: CfPagesContext) => {
   const auth = await requireAuth(context, 'workspace:read');
@@ -34,31 +59,34 @@ export const onRequestGet = async (context: CfPagesContext) => {
     }
 
     const parsed = JSON.parse(row.state_json) as Record<string, unknown>;
-    const chunkCount =
+    const orderChunkCount =
       typeof parsed._ordersChunkCount === 'number' ? parsed._ordersChunkCount : 0;
+    const inventoryChunkCount =
+      typeof parsed._inventoryChunkCount === 'number' ? parsed._inventoryChunkCount : 0;
 
-    if (chunkCount > 0 || (Array.isArray(parsed.orders) && parsed.orders.length === 0)) {
+    if (orderChunkCount > 0 || (Array.isArray(parsed.orders) && parsed.orders.length === 0)) {
       const chunkRows = await context.env.DB.prepare(
         "SELECT id, state_json FROM workspace_snapshots WHERE id LIKE 'orders_chunk_%'"
       ).all<{ id: string; state_json: string }>();
-
-      const ordered = (chunkRows.results || [])
-        .map((r) => ({
-          idx: Number(String(r.id || '').replace(ORDER_CHUNK_PREFIX, '')),
-          json: r.state_json,
-        }))
-        .filter((r) => Number.isFinite(r.idx) && r.idx >= 0)
-        .sort((a, b) => a.idx - b.idx);
-
-      if (ordered.length > 0) {
-        const mergedOrders: unknown[] = [];
-        for (const chunk of ordered) {
-          const list = JSON.parse(chunk.json) as unknown;
-          if (Array.isArray(list)) mergedOrders.push(...list);
-        }
+      const mergedOrders = mergeChunkRows(chunkRows.results || [], ORDER_CHUNK_PREFIX);
+      if (mergedOrders.length > 0 || orderChunkCount > 0) {
         parsed.orders = mergedOrders;
       }
       delete parsed._ordersChunkCount;
+    }
+
+    if (
+      inventoryChunkCount > 0 ||
+      (Array.isArray(parsed.inventory) && parsed.inventory.length === 0)
+    ) {
+      const invRows = await context.env.DB.prepare(
+        "SELECT id, state_json FROM workspace_snapshots WHERE id LIKE 'inventory_chunk_%'"
+      ).all<{ id: string; state_json: string }>();
+      const mergedInventory = mergeChunkRows(invRows.results || [], INVENTORY_CHUNK_PREFIX);
+      if (mergedInventory.length > 0 || inventoryChunkCount > 0) {
+        parsed.inventory = mergedInventory;
+      }
+      delete parsed._inventoryChunkCount;
     }
 
     const webhookRows = await context.env.DB.prepare(
@@ -101,87 +129,114 @@ export const onRequestPut = async (context: CfPagesContext) => {
 
     const state = { ...(body.state as Record<string, unknown>) };
     const orders = Array.isArray(state.orders) ? state.orders : [];
+    const inventory = Array.isArray(state.inventory) ? state.inventory : [];
     const nowIso = new Date().toISOString();
 
     const upsertSql = `INSERT INTO workspace_snapshots (id, state_json, updated_at)
        VALUES (?, ?, ?)
        ON CONFLICT(id) DO UPDATE SET state_json = excluded.state_json, updated_at = excluded.updated_at`;
 
-    const statements = [];
-    let chunkCount = 0;
+    const chunkStatements = [];
+    let ordersChunkCount = 0;
     let savedOrdersCount = orders.length;
+    let inventoryChunkCount = 0;
+    let savedInventoryCount = inventory.length;
 
-    if (orders.length > INLINE_ORDER_THRESHOLD) {
-      const cappedOrders = orders.slice(0, MAX_CHUNKS * ORDERS_PER_CHUNK);
-      savedOrdersCount = cappedOrders.length;
-      const chunks: unknown[][] = [];
-      for (let i = 0; i < cappedOrders.length; i += ORDERS_PER_CHUNK) {
-        chunks.push(cappedOrders.slice(i, i + ORDERS_PER_CHUNK));
-      }
-      chunkCount = chunks.length;
-
-      for (let i = 0; i < chunks.length; i += 1) {
-        const chunkSerialized = JSON.stringify(chunks[i]);
-        if (chunkSerialized.length > 900_000) {
-          return jsonResponse({ error: `Order chunk ${i} exceeds maximum safe D1 row size.` }, 413);
-        }
-        statements.push(
-          context.env.DB.prepare(upsertSql).bind(`${ORDER_CHUNK_PREFIX}${i}`, chunkSerialized, nowIso)
+    const rawOrdersLength = JSON.stringify(orders).length;
+    if (rawOrdersLength > INLINE_ORDER_BYTES_THRESHOLD || orders.length > 100) {
+      const orderPack = chunkRecordsByJsonBytes(orders, {
+        maxBytes: DEFAULT_MAX_CHUNK_BYTES,
+        maxItems: 100,
+        maxChunks: MAX_ORDER_CHUNKS,
+      });
+      ordersChunkCount = orderPack.chunks.length;
+      savedOrdersCount = orderPack.savedCount;
+      for (let i = 0; i < orderPack.chunks.length; i += 1) {
+        chunkStatements.push(
+          context.env.DB.prepare(upsertSql).bind(
+            `${ORDER_CHUNK_PREFIX}${i}`,
+            orderPack.chunks[i],
+            nowIso
+          )
         );
       }
-
       state.orders = [];
-      state._ordersChunkCount = chunkCount;
+      state._ordersChunkCount = ordersChunkCount;
     } else {
       delete state._ordersChunkCount;
     }
 
-    const serialized = JSON.stringify(state);
-    if (serialized.length > 900_000) {
-      return jsonResponse({ error: 'Workspace core snapshot exceeds maximum safe D1 row size.' }, 413);
-    }
-
-    statements.push(
-      context.env.DB.prepare(upsertSql).bind(WORKSPACE_ROW_ID, serialized, nowIso)
-    );
-
-    if (typeof context.env.DB.batch === 'function') {
-      await context.env.DB.batch(statements);
-    } else {
-      for (const stmt of statements) {
-        await stmt.run();
-      }
-    }
-
-    // Clean up any stale trailing order chunks
-    const existingChunks = await context.env.DB.prepare(
-      "SELECT id FROM workspace_snapshots WHERE id LIKE 'orders_chunk_%'"
-    ).all<{ id: string }>();
-
-    const deleteStmts = [];
-    for (const row of existingChunks.results || []) {
-      const idx = Number(String(row.id || '').replace(ORDER_CHUNK_PREFIX, ''));
-      if (!Number.isFinite(idx) || idx >= chunkCount) {
-        deleteStmts.push(
-          context.env.DB.prepare('DELETE FROM workspace_snapshots WHERE id = ?').bind(row.id)
+    const rawInventoryLength = JSON.stringify(inventory).length;
+    if (rawInventoryLength > INLINE_INVENTORY_BYTES_THRESHOLD || inventory.length > 150) {
+      const inventoryPack = chunkRecordsByJsonBytes(inventory, {
+        maxBytes: DEFAULT_MAX_CHUNK_BYTES,
+        maxItems: 250,
+        maxChunks: MAX_INVENTORY_CHUNKS,
+      });
+      inventoryChunkCount = inventoryPack.chunks.length;
+      savedInventoryCount = inventoryPack.savedCount;
+      for (let i = 0; i < inventoryPack.chunks.length; i += 1) {
+        chunkStatements.push(
+          context.env.DB.prepare(upsertSql).bind(
+            `${INVENTORY_CHUNK_PREFIX}${i}`,
+            inventoryPack.chunks[i],
+            nowIso
+          )
         );
       }
+      state.inventory = [];
+      state._inventoryChunkCount = inventoryChunkCount;
+    } else {
+      delete state._inventoryChunkCount;
     }
-    if (deleteStmts.length > 0) {
-      if (typeof context.env.DB.batch === 'function') {
-        await context.env.DB.batch(deleteStmts);
-      } else {
-        for (const stmt of deleteStmts) {
-          await stmt.run();
-        }
-      }
+
+    let serialized = JSON.stringify(state);
+    if (serialized.length > 900_000 && Array.isArray(state.stockLogs)) {
+      state.stockLogs = state.stockLogs.slice(0, 500);
+      serialized = JSON.stringify(state);
+    }
+    if (serialized.length > 900_000) {
+      return jsonResponse(
+        {
+          error: `Workspace core snapshot (${Math.round(serialized.length / 1024)} KB) exceeds maximum safe D1 row size.`,
+        },
+        413
+      );
+    }
+
+    // Write all chunk rows first in small D1 batches, then update the primary pointer row
+    await runStatementsInBatches(context.env.DB, chunkStatements);
+    await context.env.DB.prepare(upsertSql).bind(WORKSPACE_ROW_ID, serialized, nowIso).run();
+
+    // Clean up stale trailing order and inventory chunks
+    const [existingOrderChunks, existingInvChunks] = await Promise.all([
+      context.env.DB.prepare(
+        "SELECT id FROM workspace_snapshots WHERE id LIKE 'orders_chunk_%'"
+      ).all<{ id: string }>(),
+      context.env.DB.prepare(
+        "SELECT id FROM workspace_snapshots WHERE id LIKE 'inventory_chunk_%'"
+      ).all<{ id: string }>(),
+    ]);
+
+    const staleIds = [
+      ...findStaleChunkIds(existingOrderChunks.results || [], ORDER_CHUNK_PREFIX, ordersChunkCount),
+      ...findStaleChunkIds(existingInvChunks.results || [], INVENTORY_CHUNK_PREFIX, inventoryChunkCount),
+    ];
+
+    if (staleIds.length > 0) {
+      const deleteStmts = staleIds.map((id) =>
+        context.env.DB!.prepare('DELETE FROM workspace_snapshots WHERE id = ?').bind(id)
+      );
+      await runStatementsInBatches(context.env.DB, deleteStmts);
     }
 
     return jsonResponse({
       d1Bound: true,
       saved: true,
-      ordersChunkCount: chunkCount,
+      ordersChunkCount,
+      inventoryChunkCount,
       savedOrdersCount,
+      savedInventoryCount,
       updatedAt: nowIso,
     });
   } catch (err) {

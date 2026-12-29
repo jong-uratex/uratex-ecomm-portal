@@ -327,6 +327,14 @@ export function AppShell({
         </header>
 
         <main className="flex-1 p-4 sm:p-6 max-w-[1440px] w-full mx-auto">
+          {d1SaveStatus === 'error' && d1SaveError && (
+            <div
+              role="alert"
+              className="mb-4 px-4 py-2.5 bg-rose-50 border border-rose-200 text-rose-800 text-xs rounded-lg"
+            >
+              <strong className="font-semibold">Cloudflare D1 save failed:</strong> {d1SaveError}
+            </div>
+          )}
           {toastMessage && (
             <div
               role="status"

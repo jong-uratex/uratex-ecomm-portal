@@ -107,6 +107,7 @@ export async function saveWorkspaceD1(state: PortalState): Promise<{
   saved: boolean;
   updatedAt?: string;
   savedOrdersCount?: number;
+  savedInventoryCount?: number;
   error?: string;
 }> {
   try {
@@ -120,6 +121,7 @@ export async function saveWorkspaceD1(state: PortalState): Promise<{
       saved?: boolean;
       updatedAt?: string;
       savedOrdersCount?: number;
+      savedInventoryCount?: number;
       error?: string;
     }>(res);
     if (!data) {
@@ -141,6 +143,7 @@ export async function saveWorkspaceD1(state: PortalState): Promise<{
       saved: Boolean(data.saved),
       updatedAt: data.updatedAt,
       savedOrdersCount: data.savedOrdersCount,
+      savedInventoryCount: data.savedInventoryCount,
     };
   } catch (err) {
     return {

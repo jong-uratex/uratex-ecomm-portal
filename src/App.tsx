@@ -358,7 +358,15 @@ export default function App() {
           lastSavedStateRef.current = nextState;
           setD1SaveStatus('saved');
           setD1SaveError(null);
-          notify(`${result.message} Saved to Cloudflare D1.`);
+          const countSummary =
+            typeof saveRes.savedOrdersCount === 'number'
+              ? ` Saved ${saveRes.savedOrdersCount.toLocaleString('en-US')} orders${
+                  typeof saveRes.savedInventoryCount === 'number'
+                    ? ` and ${saveRes.savedInventoryCount.toLocaleString('en-US')} SKUs`
+                    : ''
+                } to Cloudflare D1.`
+              : ' Saved to Cloudflare D1.';
+          notify(`${result.message}${countSummary}`);
         } else if (saveRes.d1Bound) {
           setD1SaveStatus('error');
           setD1SaveError(saveRes.error || 'Failed to save synced orders to Cloudflare D1.');
