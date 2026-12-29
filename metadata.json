@@ -1,0 +1,6 @@
+{
+  "name": "Uratex Ecomm Portal",
+  "description": "Centralized Shopify E-Commerce & Customer Service operations portal for uratex-philippines.myshopify.com featuring order tracking, order management, inquiry ticketing, inventory control, and performance analytics.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
