@@ -6,9 +6,8 @@ pages_build_output_dir = "dist"
 SHOPIFY_STORE_DOMAIN = "uratex-philippines.myshopify.com"
 SHOPIFY_API_VERSION = "2025-01"
 
-# Bind D1 in Cloudflare Dashboard (Pages → Settings → Bindings → D1 database: DB → uratex-ecomm-db),
-# OR uncomment the block below and replace database_id with your real D1 UUID:
-# [[d1_databases]]
-# binding = "DB"
-# database_name = "uratex-ecomm-db"
-# database_id = "d2747e9c-d985-4e46-8f6e-9dd548403661"
+# D1 database binding (managed via wrangler.toml; push to GitHub to trigger Cloudflare Pages deploy).
+[[d1_databases]]
+binding = "DB"
+database_name = "uratex-ecomm-db"
+database_id = "d2747e9c-d985-4e46-8f6e-9dd548403661"
