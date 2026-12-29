@@ -46,12 +46,14 @@ export async function fetchWorkspaceD1(): Promise<{
   updatedAt?: string;
   state: Partial<PortalState> | null;
   webhookEvents: WebhookEventSummary[];
+  error?: string;
 }> {
   try {
     const res = await authFetch('/api/workspace');
     const data = await readJsonSafe<{
       d1Bound?: boolean;
       updatedAt?: string;
+      error?: string;
       state?: Partial<PortalState> | null;
       webhookEvents?: Array<{
         id: string;
@@ -66,6 +68,14 @@ export async function fetchWorkspaceD1(): Promise<{
     }>(res);
     if (!data) {
       return { d1Bound: false, state: null, webhookEvents: [] };
+    }
+    if (!res.ok) {
+      return {
+        d1Bound: Boolean(data.d1Bound),
+        state: null,
+        webhookEvents: [],
+        error: data.error || `Unable to load workspace from Cloudflare D1 (HTTP ${res.status}).`,
+      };
     }
     const events: WebhookEventSummary[] = Array.isArray(data.webhookEvents)
       ? data.webhookEvents.map((e) => ({
@@ -82,8 +92,13 @@ export async function fetchWorkspaceD1(): Promise<{
       state: data.state ?? null,
       webhookEvents: events,
     };
-  } catch {
-    return { d1Bound: false, state: null, webhookEvents: [] };
+  } catch (err) {
+    return {
+      d1Bound: false,
+      state: null,
+      webhookEvents: [],
+      error: err instanceof Error ? err.message : 'Unable to reach workspace endpoint.',
+    };
   }
 }
 
@@ -91,6 +106,8 @@ export async function saveWorkspaceD1(state: PortalState): Promise<{
   d1Bound: boolean;
   saved: boolean;
   updatedAt?: string;
+  savedOrdersCount?: number;
+  error?: string;
 }> {
   try {
     const res = await authFetch('/api/workspace', {
@@ -98,14 +115,39 @@ export async function saveWorkspaceD1(state: PortalState): Promise<{
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ state }),
     });
-    const data = await readJsonSafe<{ d1Bound?: boolean; saved?: boolean; updatedAt?: string }>(res);
+    const data = await readJsonSafe<{
+      d1Bound?: boolean;
+      saved?: boolean;
+      updatedAt?: string;
+      savedOrdersCount?: number;
+      error?: string;
+    }>(res);
+    if (!data) {
+      return {
+        d1Bound: false,
+        saved: false,
+        error: `Unexpected non-JSON response saving to D1 (HTTP ${res.status}).`,
+      };
+    }
+    if (!res.ok) {
+      return {
+        d1Bound: data.d1Bound !== false,
+        saved: false,
+        error: data.error || `Failed to save workspace to D1 (HTTP ${res.status}).`,
+      };
+    }
     return {
-      d1Bound: Boolean(data?.d1Bound),
-      saved: Boolean(data?.saved),
-      updatedAt: data?.updatedAt,
+      d1Bound: Boolean(data.d1Bound),
+      saved: Boolean(data.saved),
+      updatedAt: data.updatedAt,
+      savedOrdersCount: data.savedOrdersCount,
     };
-  } catch {
-    return { d1Bound: false, saved: false };
+  } catch (err) {
+    return {
+      d1Bound: true,
+      saved: false,
+      error: err instanceof Error ? err.message : 'Network error saving workspace to D1.',
+    };
   }
 }
 
@@ -182,7 +224,7 @@ export async function syncAllShopifyData(
   productsCount: number;
   message: string;
 }> {
-  const MAX_ORDER_PAGES = 36; // Up to 9,000 orders (matches D1 chunk cap)
+  const MAX_ORDER_PAGES = 40; // Up to 10,000 orders (matches D1 chunk cap)
   const MAX_PRODUCT_PAGES = 20; // Up to 5,000 products
 
   onProgress?.('Syncing orders...');

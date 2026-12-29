@@ -24,21 +24,28 @@ import {
   verifyShopifyHmac,
 } from './functions/_shared/shopify';
 import {
+  createDefaultRbacConfig,
   DEFAULT_ADMIN_SEED,
+  enforceAdminLockedPermissions,
   generateSessionToken,
   generateUserId,
   hashPassword,
   hashSessionToken,
-  hasPermission,
   MIN_PASSWORD_LENGTH,
   normalizeEmail,
   normalizeRole,
   Permission,
   PublicUser,
-  ROLE_PERMISSIONS,
+  RbacConfig,
+  RbacRoleDefinition,
+  resolveRoleDefinition,
+  resolveUserAccess,
+  sanitizePermissions,
+  sanitizeRoleId,
   SESSION_TTL_MS,
   StoredUserRecord,
   toPublicUser,
+  VALID_ROLES,
   validatePassword,
   verifyPassword,
 } from './functions/_shared/auth';
@@ -68,6 +75,7 @@ function createApp() {
   // In-memory store for local Express preview only (no plaintext secret files written to disk).
   // When deployed to Cloudflare Pages, /functions/api/shopify/credentials/* persists to D1.
   let memoryCredentials: StoredShopifyCredentials | null = null;
+  let memoryRbacConfig: RbacConfig = createDefaultRbacConfig();
   const memoryUsers = new Map<string, StoredUserRecord>();
   const memorySessions = new Map<string, { userId: string; expiresAt: number }>();
 
@@ -141,11 +149,12 @@ function createApp() {
       res.status(401).json({ error: 'Your account is inactive or no longer exists.' });
       return null;
     }
-    if (permission && !hasPermission(user.role, permission)) {
+    const publicUser = toPublicUser(user, memoryRbacConfig);
+    if (permission && !publicUser.permissions.includes(permission)) {
       res.status(403).json({ error: 'You do not have permission to perform this action.' });
       return null;
     }
-    return { user: toPublicUser(user), tokenHash };
+    return { user: publicUser, tokenHash };
   };
 
   const resolveExpressShopifyConfig = (): ShopifyConfig => {
@@ -278,11 +287,12 @@ function createApp() {
     const expiresAtMs = Date.now() + SESSION_TTL_MS;
     memorySessions.set(tokenHash, { userId: user.id, expiresAt: expiresAtMs });
 
+    const publicUser = toPublicUser(user, memoryRbacConfig);
     res.json({
       token,
       expiresAt: new Date(expiresAtMs).toISOString(),
-      user: toPublicUser(user),
-      permissions: ROLE_PERMISSIONS[user.role],
+      user: publicUser,
+      permissions: publicUser.permissions,
     });
   });
 
@@ -298,7 +308,7 @@ function createApp() {
   app.get('/api/auth/me', async (req: Request, res: Response) => {
     const auth = await requireExpressAuth(req, res);
     if (!auth) return;
-    res.json({ user: auth.user, permissions: ROLE_PERMISSIONS[auth.user.role] });
+    res.json({ user: auth.user, permissions: auth.user.permissions });
   });
 
   app.post('/api/auth/change-password', async (req: Request, res: Response) => {
@@ -337,10 +347,120 @@ function createApp() {
     res.json({ updated: true, message: 'Your password has been updated.' });
   });
 
+  app.get('/api/roles', async (req: Request, res: Response) => {
+    const auth = await requireExpressAuth(req, res);
+    if (!auth) return;
+    res.json({ config: memoryRbacConfig });
+  });
+
+  app.put('/api/roles', async (req: Request, res: Response) => {
+    const auth = await requireExpressAuth(req, res, 'roles:manage');
+    if (!auth) return;
+
+    const body = (req.body && typeof req.body === 'object' ? req.body : {}) as {
+      roles?: unknown;
+    };
+    if (!Array.isArray(body.roles) || body.roles.length === 0) {
+      res.status(400).json({ error: 'At least one role definition is required.' });
+      return;
+    }
+
+    const existingById = new Map(memoryRbacConfig.roles.map((r) => [r.id, r]));
+    const nextRoles: RbacRoleDefinition[] = [];
+    const seenIds = new Set<string>();
+    let customCount = 0;
+
+    for (const candidate of body.roles) {
+      if (!candidate || typeof candidate !== 'object') {
+        res.status(400).json({ error: 'Invalid role entry in payload.' });
+        return;
+      }
+      const r = candidate as Record<string, unknown>;
+      const id = sanitizeRoleId(r.id);
+      if (!id) {
+        res.status(400).json({
+          error: 'Role IDs must be 2–48 lowercase letters, numbers, hyphens, or underscores.',
+        });
+        return;
+      }
+      if (seenIds.has(id)) {
+        res.status(400).json({ error: `Duplicate role ID "${id}".` });
+        return;
+      }
+      seenIds.add(id);
+
+      const name = typeof r.name === 'string' ? r.name.trim().slice(0, 60) : '';
+      if (!name) {
+        res.status(400).json({ error: `Role "${id}" must have a display name.` });
+        return;
+      }
+      const description = typeof r.description === 'string' ? r.description.trim().slice(0, 220) : '';
+      const isSystem = VALID_ROLES.has(id as 'admin' | 'manager' | 'agent' | 'viewer');
+      if (!isSystem) {
+        customCount += 1;
+        if (customCount > 20) {
+          res.status(400).json({ error: 'Maximum of 20 custom roles reached.' });
+          return;
+        }
+      }
+
+      const baseRole = isSystem
+        ? (id as 'admin' | 'manager' | 'agent' | 'viewer')
+        : normalizeRole(r.baseRole) || existingById.get(id)?.baseRole || 'viewer';
+      const permissions = enforceAdminLockedPermissions(id, sanitizePermissions(r.permissions));
+      nextRoles.push({ id, name, description, isSystem, baseRole, permissions });
+    }
+
+    for (const sysId of ['admin', 'manager', 'agent', 'viewer'] as const) {
+      if (!seenIds.has(sysId)) {
+        const existingSys = existingById.get(sysId);
+        if (existingSys) {
+          nextRoles.push(existingSys);
+          seenIds.add(sysId);
+        }
+      }
+    }
+
+    const assignedRoleCounts = new Map<string, number>();
+    for (const user of memoryUsers.values()) {
+      const access = resolveUserAccess(user, memoryRbacConfig);
+      if (!VALID_ROLES.has(access.roleId as 'admin' | 'manager' | 'agent' | 'viewer')) {
+        assignedRoleCounts.set(access.roleId, (assignedRoleCounts.get(access.roleId) || 0) + 1);
+      }
+    }
+    for (const [assignedId, count] of assignedRoleCounts.entries()) {
+      if (!seenIds.has(assignedId)) {
+        const removed = existingById.get(assignedId);
+        res.status(409).json({
+          error: `Cannot delete role "${removed?.name || assignedId}" while ${count} user(s) are assigned to it.`,
+        });
+        return;
+      }
+    }
+
+    const nextOverrides: Record<string, string> = {};
+    for (const [userId, overrideRoleId] of Object.entries(memoryRbacConfig.userRoleOverrides)) {
+      if (
+        seenIds.has(overrideRoleId) &&
+        !VALID_ROLES.has(overrideRoleId as 'admin' | 'manager' | 'agent' | 'viewer')
+      ) {
+        nextOverrides[userId] = overrideRoleId;
+      }
+    }
+
+    memoryRbacConfig = {
+      roles: nextRoles,
+      userRoleOverrides: nextOverrides,
+      updatedAt: new Date().toISOString(),
+    };
+
+    res.json({ config: memoryRbacConfig, message: 'RBAC roles and permissions saved.' });
+  });
+
   app.get('/api/users', async (req: Request, res: Response) => {
     const auth = await requireExpressAuth(req, res, 'users:manage');
     if (!auth) return;
-    const users = Array.from(memoryUsers.values()).map(toPublicUser);
+    const users = Array.from(memoryUsers.values()).map((u) => toPublicUser(u, memoryRbacConfig));
     res.json({ users });
   });
 
@@ -352,6 +472,7 @@ function createApp() {
       email?: unknown;
       fullName?: unknown;
       role?: unknown;
+      roleId?: unknown;
       password?: unknown;
     };
     const email = normalizeEmail(body.email);
@@ -364,9 +485,15 @@ function createApp() {
       res.status(400).json({ error: 'Full name is required.' });
       return;
     }
-    const role = normalizeRole(body.role);
-    if (!role) {
-      res.status(400).json({ error: 'Invalid role. Choose admin, manager, agent, or viewer.' });
+    const requestedRoleKey =
+      typeof body.roleId === 'string' && body.roleId.trim()
+        ? body.roleId.trim()
+        : typeof body.role === 'string'
+          ? body.role.trim()
+          : '';
+    const resolvedRole = resolveRoleDefinition(requestedRoleKey, memoryRbacConfig);
+    if (!resolvedRole) {
+      res.status(400).json({ error: 'Invalid role selected.' });
       return;
     }
     const password = validatePassword(body.password);
@@ -386,7 +513,7 @@ function createApp() {
       id,
       email,
       fullName,
-      role,
+      role: resolvedRole.baseRole,
       passwordHash,
       isActive: true,
       createdBy: auth.user.email,
@@ -395,9 +522,19 @@ function createApp() {
       updatedAt: nowIso,
     };
     memoryUsers.set(id, created);
+    if (!resolvedRole.isSystem) {
+      memoryRbacConfig = {
+        ...memoryRbacConfig,
+        userRoleOverrides: {
+          ...memoryRbacConfig.userRoleOverrides,
+          [id]: resolvedRole.id,
+        },
+        updatedAt: nowIso,
+      };
+    }
     res.status(201).json({
-      user: toPublicUser(created),
-      message: `Created ${role} account for ${fullName}.`,
+      user: toPublicUser(created, memoryRbacConfig),
+      message: `Created ${resolvedRole.name} account for ${fullName}.`,
     });
   });
 
@@ -416,9 +553,11 @@ function createApp() {
       return;
     }
 
+    const currentAccess = resolveUserAccess(target, memoryRbacConfig);
     const body = (req.body && typeof req.body === 'object' ? req.body : {}) as {
       fullName?: unknown;
       role?: unknown;
+      roleId?: unknown;
       isActive?: unknown;
       password?: unknown;
     };
@@ -426,18 +565,27 @@ function createApp() {
       typeof body.fullName === 'string' && body.fullName.trim()
         ? body.fullName.trim().slice(0, 120)
         : target.fullName;
-    const nextRole = body.role !== undefined ? normalizeRole(body.role) : target.role;
-    if (!nextRole) {
+
+    const requestedRoleKey =
+      body.roleId !== undefined
+        ? String(body.roleId || '').trim()
+        : body.role !== undefined
+          ? String(body.role || '').trim()
+          : currentAccess.roleId;
+
+    const nextResolvedRole = resolveRoleDefinition(requestedRoleKey, memoryRbacConfig);
+    if (!nextResolvedRole) {
       res.status(400).json({ error: 'Invalid role specified.' });
       return;
     }
+    const nextBaseRole = nextResolvedRole.baseRole;
     const nextIsActive = typeof body.isActive === 'boolean' ? body.isActive : target.isActive;
 
-    if (target.id === auth.user.id && (nextRole !== 'admin' || !nextIsActive)) {
+    if (target.id === auth.user.id && (nextResolvedRole.id !== 'admin' || !nextIsActive)) {
       res.status(400).json({ error: 'You cannot remove your own admin role or deactivate your own account.' });
       return;
     }
-    if (target.role === 'admin' && target.isActive && (nextRole !== 'admin' || !nextIsActive)) {
+    if (target.role === 'admin' && target.isActive && (nextBaseRole !== 'admin' || !nextIsActive)) {
       if (countMemoryActiveAdmins() <= 1) {
         res.status(400).json({ error: 'At least one active administrator account is required.' });
         return;
@@ -455,17 +603,33 @@ function createApp() {
       passwordChanged = true;
     }
 
-    const roleChanged = nextRole !== target.role;
+    const roleChanged = nextResolvedRole.id !== currentAccess.roleId || nextBaseRole !== target.role;
+    const nowIso = new Date().toISOString();
     target.fullName = nextFullName;
-    target.role = nextRole;
+    target.role = nextBaseRole;
     target.isActive = nextIsActive;
-    target.updatedAt = new Date().toISOString();
+    target.updatedAt = nowIso;
+
+    const nextOverrides = { ...memoryRbacConfig.userRoleOverrides };
+    if (nextResolvedRole.isSystem) {
+      delete nextOverrides[target.id];
+    } else {
+      nextOverrides[target.id] = nextResolvedRole.id;
+    }
+    memoryRbacConfig = {
+      ...memoryRbacConfig,
+      userRoleOverrides: nextOverrides,
+      updatedAt: nowIso,
+    };
 
     if (!nextIsActive || passwordChanged || roleChanged) {
       revokeMemoryUserSessions(target.id, target.id === auth.user.id ? auth.tokenHash : undefined);
     }
 
-    res.json({ user: toPublicUser(target), message: `Updated ${target.fullName}.` });
+    res.json({
+      user: toPublicUser(target, memoryRbacConfig),
+      message: `Updated ${target.fullName}.`,
+    });
   });
 
   app.delete('/api/users/:userId', async (req: Request, res: Response) => {
@@ -492,6 +656,15 @@ function createApp() {
     }
     revokeMemoryUserSessions(target.id);
     memoryUsers.delete(target.id);
+    if (Object.prototype.hasOwnProperty.call(memoryRbacConfig.userRoleOverrides, target.id)) {
+      const nextOverrides = { ...memoryRbacConfig.userRoleOverrides };
+      delete nextOverrides[target.id];
+      memoryRbacConfig = {
+        ...memoryRbacConfig,
+        userRoleOverrides: nextOverrides,
+        updatedAt: new Date().toISOString(),
+      };
+    }
     res.json({ deleted: true, id: target.id, message: `Deleted account ${target.email}.` });
   });
 

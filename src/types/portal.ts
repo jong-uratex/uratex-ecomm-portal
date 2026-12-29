@@ -316,11 +316,54 @@ export interface PortalState {
 
 export type UserRole = 'admin' | 'manager' | 'agent' | 'viewer';
 
+export type Permission =
+  | 'workspace:read'
+  | 'workspace:write'
+  | 'orders:edit'
+  | 'orders:fulfill'
+  | 'orders:cancel'
+  | 'orders:refund'
+  | 'orders:export'
+  | 'inquiries:resolve'
+  | 'inquiries:templates'
+  | 'rma:manage'
+  | 'rma:approve'
+  | 'customers:notes'
+  | 'inventory:manage'
+  | 'inventory:transfer'
+  | 'inventory:audit'
+  | 'analytics:view'
+  | 'analytics:export'
+  | 'shopify:sync'
+  | 'shopify:credentials'
+  | 'users:manage'
+  | 'roles:manage'
+  | 'settings:view'
+  | 'workspace:reset';
+
+export interface RbacRoleDefinition {
+  id: string;
+  name: string;
+  description: string;
+  isSystem: boolean;
+  baseRole: UserRole;
+  permissions: Permission[];
+}
+
+export interface RbacConfig {
+  roles: RbacRoleDefinition[];
+  userRoleOverrides: Record<string, string>;
+  updatedAt: string;
+}
+
 export interface AuthUser {
   id: string;
   email: string;
   fullName: string;
   role: UserRole;
+  roleId?: string;
+  roleName?: string;
+  permissions?: Permission[];
   isActive: boolean;
   createdBy: string | null;
   lastLoginAt: string | null;
@@ -332,4 +375,5 @@ export interface AuthSessionResponse {
   token: string;
   expiresAt: string;
   user: AuthUser;
+  permissions?: Permission[];
 }

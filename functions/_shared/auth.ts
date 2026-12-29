@@ -9,12 +9,38 @@ export type Permission =
   | 'orders:fulfill'
   | 'orders:cancel'
   | 'orders:refund'
-  | 'shopify:sync'
+  | 'orders:export'
+  | 'inquiries:resolve'
+  | 'inquiries:templates'
+  | 'rma:manage'
+  | 'rma:approve'
+  | 'customers:notes'
   | 'inventory:manage'
-  | 'settings:view'
+  | 'inventory:transfer'
+  | 'inventory:audit'
+  | 'analytics:view'
+  | 'analytics:export'
+  | 'shopify:sync'
   | 'shopify:credentials'
   | 'users:manage'
+  | 'roles:manage'
+  | 'settings:view'
   | 'workspace:reset';
+
+export interface RbacRoleDefinition {
+  id: string;
+  name: string;
+  description: string;
+  isSystem: boolean;
+  baseRole: UserRole;
+  permissions: Permission[];
+}
+
+export interface RbacConfig {
+  roles: RbacRoleDefinition[];
+  userRoleOverrides: Record<string, string>;
+  updatedAt: string;
+}
 
 export interface AuthEnv extends ShopifyEnv {
   ADMIN_EMAIL?: string;
@@ -40,6 +66,9 @@ export interface PublicUser {
   email: string;
   fullName: string;
   role: UserRole;
+  roleId: string;
+  roleName: string;
+  permissions: Permission[];
   isActive: boolean;
   createdBy: string | null;
   lastLoginAt: string | null;
@@ -58,22 +87,48 @@ export const DEFAULT_ADMIN_SEED = {
 };
 
 export const VALID_ROLES: ReadonlySet<UserRole> = new Set(['admin', 'manager', 'agent', 'viewer']);
+export const SAFE_ROLE_ID_REGEX = /^[a-z0-9][a-z0-9_-]{1,47}$/;
+export const RBAC_SNAPSHOT_ID = 'rbac_config';
+
+export const ALL_PERMISSIONS: readonly Permission[] = [
+  'workspace:read',
+  'workspace:write',
+  'orders:edit',
+  'orders:fulfill',
+  'orders:cancel',
+  'orders:refund',
+  'orders:export',
+  'inquiries:resolve',
+  'inquiries:templates',
+  'rma:manage',
+  'rma:approve',
+  'customers:notes',
+  'inventory:manage',
+  'inventory:transfer',
+  'inventory:audit',
+  'analytics:view',
+  'analytics:export',
+  'shopify:sync',
+  'shopify:credentials',
+  'users:manage',
+  'roles:manage',
+  'settings:view',
+  'workspace:reset',
+];
+
+export const VALID_PERMISSIONS: ReadonlySet<Permission> = new Set(ALL_PERMISSIONS);
+
+export const LOCKED_ADMIN_PERMISSIONS: readonly Permission[] = [
+  'workspace:read',
+  'settings:view',
+  'shopify:credentials',
+  'users:manage',
+  'roles:manage',
+  'workspace:reset',
+];
 
 export const ROLE_PERMISSIONS: Record<UserRole, readonly Permission[]> = {
-  admin: [
-    'workspace:read',
-    'workspace:write',
-    'orders:edit',
-    'orders:fulfill',
-    'orders:cancel',
-    'orders:refund',
-    'shopify:sync',
-    'inventory:manage',
-    'settings:view',
-    'shopify:credentials',
-    'users:manage',
-    'workspace:reset',
-  ],
+  admin: [...ALL_PERMISSIONS],
   manager: [
     'workspace:read',
     'workspace:write',
@@ -81,8 +136,18 @@ export const ROLE_PERMISSIONS: Record<UserRole, readonly Permission[]> = {
     'orders:fulfill',
     'orders:cancel',
     'orders:refund',
-    'shopify:sync',
+    'orders:export',
+    'inquiries:resolve',
+    'inquiries:templates',
+    'rma:manage',
+    'rma:approve',
+    'customers:notes',
     'inventory:manage',
+    'inventory:transfer',
+    'inventory:audit',
+    'analytics:view',
+    'analytics:export',
+    'shopify:sync',
     'settings:view',
   ],
   agent: [
@@ -90,18 +155,197 @@ export const ROLE_PERMISSIONS: Record<UserRole, readonly Permission[]> = {
     'workspace:write',
     'orders:edit',
     'orders:fulfill',
+    'inquiries:resolve',
+    'rma:manage',
+    'customers:notes',
+    'analytics:view',
   ],
-  viewer: ['workspace:read'],
+  viewer: ['workspace:read', 'analytics:view'],
 };
+
+export const DEFAULT_RBAC_ROLES: readonly RbacRoleDefinition[] = [
+  {
+    id: 'admin',
+    name: 'Admin',
+    description:
+      'Full access including user management, RBAC configuration, Shopify credentials, token generation, and workspace reset.',
+    isSystem: true,
+    baseRole: 'admin',
+    permissions: [...ROLE_PERMISSIONS.admin],
+  },
+  {
+    id: 'manager',
+    name: 'Manager',
+    description:
+      'Manage orders, refunds, cancellations, fulfillment, inventory audits, store sync, and view settings.',
+    isSystem: true,
+    baseRole: 'manager',
+    permissions: [...ROLE_PERMISSIONS.manager],
+  },
+  {
+    id: 'agent',
+    name: 'CS Agent',
+    description:
+      'Manage customer inquiries, RMA claims, customer notes, order notes/tracking, and fulfillments.',
+    isSystem: true,
+    baseRole: 'agent',
+    permissions: [...ROLE_PERMISSIONS.agent],
+  },
+  {
+    id: 'viewer',
+    name: 'Viewer',
+    description:
+      'Read-only access to dashboards, orders, tracking, inquiries, inventory, and analytics.',
+    isSystem: true,
+    baseRole: 'viewer',
+    permissions: [...ROLE_PERMISSIONS.viewer],
+  },
+];
+
+export function createDefaultRbacConfig(): RbacConfig {
+  return {
+    roles: DEFAULT_RBAC_ROLES.map((r) => ({ ...r, permissions: [...r.permissions] })),
+    userRoleOverrides: {},
+    updatedAt: new Date(0).toISOString(),
+  };
+}
 
 export const SESSION_TTL_MS = 1000 * 60 * 60 * 12; // 12 hours
 export const MIN_PASSWORD_LENGTH = 8;
 export const MAX_PASSWORD_LENGTH = 128;
 const PBKDF2_ITERATIONS = 100000;
 const EMAIL_REGEX = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+const SAFE_OVERRIDE_KEY_REGEX = /^[a-zA-Z0-9_-]{3,80}$/;
+const MAX_CUSTOM_ROLES = 20;
 
 export function hasPermission(role: UserRole, permission: Permission): boolean {
   return ROLE_PERMISSIONS[role].includes(permission);
+}
+
+export function sanitizeRoleId(raw: unknown): string | null {
+  if (typeof raw !== 'string') return null;
+  const cleaned = raw.trim().toLowerCase();
+  if (!SAFE_ROLE_ID_REGEX.test(cleaned)) return null;
+  return cleaned;
+}
+
+export function sanitizePermissions(raw: unknown): Permission[] {
+  if (!Array.isArray(raw)) return [];
+  const seen = new Set<Permission>();
+  for (const item of raw) {
+    if (typeof item === 'string' && VALID_PERMISSIONS.has(item as Permission)) {
+      seen.add(item as Permission);
+    }
+  }
+  return Array.from(seen);
+}
+
+export function enforceAdminLockedPermissions(roleId: string, permissions: Permission[]): Permission[] {
+  if (roleId !== 'admin') return permissions;
+  const set = new Set<Permission>(permissions);
+  for (const locked of LOCKED_ADMIN_PERMISSIONS) {
+    set.add(locked);
+  }
+  return Array.from(set);
+}
+
+export function normalizeRbacConfig(raw: unknown): RbacConfig {
+  const defaults = createDefaultRbacConfig();
+  if (!raw || typeof raw !== 'object') return defaults;
+  const obj = raw as { roles?: unknown; userRoleOverrides?: unknown; updatedAt?: unknown };
+
+  const rolesById = new Map<string, RbacRoleDefinition>();
+  for (const sys of DEFAULT_RBAC_ROLES) {
+    rolesById.set(sys.id, { ...sys, permissions: [...sys.permissions] });
+  }
+
+  if (Array.isArray(obj.roles)) {
+    let customCount = 0;
+    for (const candidate of obj.roles) {
+      if (!candidate || typeof candidate !== 'object') continue;
+      const r = candidate as Record<string, unknown>;
+      const id = sanitizeRoleId(r.id);
+      if (!id) continue;
+
+      const isSystem = VALID_ROLES.has(id as UserRole);
+      if (!isSystem && customCount >= MAX_CUSTOM_ROLES) continue;
+
+      const existingSys = isSystem ? rolesById.get(id) : undefined;
+      const rawName = typeof r.name === 'string' ? r.name.trim().slice(0, 60) : '';
+      const rawDesc = typeof r.description === 'string' ? r.description.trim().slice(0, 220) : '';
+      const baseRole = isSystem
+        ? (id as UserRole)
+        : normalizeRole(r.baseRole) || 'viewer';
+      const perms = enforceAdminLockedPermissions(id, sanitizePermissions(r.permissions));
+
+      rolesById.set(id, {
+        id,
+        name: rawName || existingSys?.name || id,
+        description: rawDesc || existingSys?.description || '',
+        isSystem,
+        baseRole,
+        permissions: perms,
+      });
+
+      if (!isSystem) customCount += 1;
+    }
+  }
+
+  const cleanOverrides: Record<string, string> = {};
+  if (obj.userRoleOverrides && typeof obj.userRoleOverrides === 'object' && !Array.isArray(obj.userRoleOverrides)) {
+    for (const [userId, roleId] of Object.entries(obj.userRoleOverrides as Record<string, unknown>)) {
+      if (
+        userId === '__proto__' ||
+        userId === 'constructor' ||
+        userId === 'prototype' ||
+        !SAFE_OVERRIDE_KEY_REGEX.test(userId)
+      ) {
+        continue;
+      }
+      const safeRole = sanitizeRoleId(roleId);
+      if (safeRole && rolesById.has(safeRole) && !VALID_ROLES.has(safeRole as UserRole)) {
+        cleanOverrides[userId] = safeRole;
+      }
+    }
+  }
+
+  return {
+    roles: Array.from(rolesById.values()),
+    userRoleOverrides: cleanOverrides,
+    updatedAt: typeof obj.updatedAt === 'string' ? obj.updatedAt : defaults.updatedAt,
+  };
+}
+
+export function resolveRoleDefinition(
+  roleInput: string | null | undefined,
+  config?: RbacConfig | null
+): RbacRoleDefinition | null {
+  if (!roleInput) return null;
+  const safeId = sanitizeRoleId(roleInput);
+  if (!safeId) return null;
+  const roles = config?.roles || DEFAULT_RBAC_ROLES;
+  return roles.find((r) => r.id === safeId) || null;
+}
+
+export function resolveUserAccess(
+  user: Pick<StoredUserRecord, 'id' | 'role'>,
+  config?: RbacConfig | null
+): { roleId: string; roleName: string; permissions: Permission[] } {
+  const safeConfig = config || createDefaultRbacConfig();
+  const overrideRoleId = Object.prototype.hasOwnProperty.call(safeConfig.userRoleOverrides, user.id)
+    ? safeConfig.userRoleOverrides[user.id]
+    : undefined;
+  const resolved =
+    (overrideRoleId ? resolveRoleDefinition(overrideRoleId, safeConfig) : null) ||
+    resolveRoleDefinition(user.role, safeConfig) ||
+    DEFAULT_RBAC_ROLES.find((r) => r.id === user.role) ||
+    DEFAULT_RBAC_ROLES[3];
+
+  return {
+    roleId: resolved.id,
+    roleName: resolved.name,
+    permissions: enforceAdminLockedPermissions(resolved.id, [...resolved.permissions]),
+  };
 }
 
 export function normalizeEmail(raw: unknown): string | null {
@@ -123,12 +367,16 @@ export function validatePassword(raw: unknown): string | null {
   return raw;
 }
 
-export function toPublicUser(user: StoredUserRecord): PublicUser {
+export function toPublicUser(user: StoredUserRecord, config?: RbacConfig | null): PublicUser {
+  const access = resolveUserAccess(user, config);
   return {
     id: user.id,
     email: user.email,
     fullName: user.fullName,
     role: user.role,
+    roleId: access.roleId,
+    roleName: access.roleName,
+    permissions: access.permissions,
     isActive: user.isActive,
     createdBy: user.createdBy,
     lastLoginAt: user.lastLoginAt,
@@ -327,7 +575,45 @@ export async function findUserByIdD1(db: D1Database, userId: string): Promise<St
   return row ? mapUserRow(row) : null;
 }
 
-export async function listUsersD1(db: D1Database): Promise<PublicUser[]> {
+export async function readRbacConfigD1(db: D1Database): Promise<RbacConfig> {
+  try {
+    const row = await db
+      .prepare('SELECT state_json, updated_at FROM workspace_snapshots WHERE id = ?')
+      .bind(RBAC_SNAPSHOT_ID)
+      .first<{ state_json: string; updated_at: string }>();
+    if (!row?.state_json) {
+      return createDefaultRbacConfig();
+    }
+    const parsed = JSON.parse(row.state_json) as Record<string, unknown>;
+    return normalizeRbacConfig({ ...parsed, updatedAt: row.updated_at || parsed.updatedAt });
+  } catch {
+    return createDefaultRbacConfig();
+  }
+}
+
+export async function saveRbacConfigD1(db: D1Database, config: RbacConfig): Promise<RbacConfig> {
+  const nowIso = new Date().toISOString();
+  const clean = normalizeRbacConfig({ ...config, updatedAt: nowIso });
+  const serialized = JSON.stringify({
+    roles: clean.roles,
+    userRoleOverrides: clean.userRoleOverrides,
+    updatedAt: clean.updatedAt,
+  });
+
+  await db
+    .prepare(
+      `INSERT INTO workspace_snapshots (id, state_json, updated_at)
+       VALUES (?, ?, ?)
+       ON CONFLICT(id) DO UPDATE SET state_json = excluded.state_json, updated_at = excluded.updated_at`
+    )
+    .bind(RBAC_SNAPSHOT_ID, serialized, clean.updatedAt)
+    .run();
+
+  return clean;
+}
+
+export async function listUsersD1(db: D1Database, rbacConfig?: RbacConfig): Promise<PublicUser[]> {
+  const config = rbacConfig || (await readRbacConfigD1(db));
   const { results = [] } = await db
     .prepare(
       `SELECT id, email, full_name, role, password_hash, is_active, created_by, last_login_at, created_at, updated_at
@@ -335,7 +621,7 @@ export async function listUsersD1(db: D1Database): Promise<PublicUser[]> {
        ORDER BY created_at ASC`
     )
     .all<RawUserRow>();
-  return results.map((r) => toPublicUser(mapUserRow(r)));
+  return results.map((r) => toPublicUser(mapUserRow(r), config));
 }
 
 export async function countActiveAdminsD1(db: D1Database): Promise<number> {
@@ -447,7 +733,10 @@ export async function requireAuth(
     };
   }
 
-  if (requiredPermission && !hasPermission(user.role, requiredPermission)) {
+  const rbacConfig = await readRbacConfigD1(context.env.DB);
+  const publicUser = toPublicUser(user, rbacConfig);
+
+  if (requiredPermission && !publicUser.permissions.includes(requiredPermission)) {
     return {
       ok: false,
       response: jsonResponse(
@@ -457,5 +746,5 @@ export async function requireAuth(
     };
   }
 
-  return { ok: true, user: toPublicUser(user), token };
+  return { ok: true, user: publicUser, token };
 }

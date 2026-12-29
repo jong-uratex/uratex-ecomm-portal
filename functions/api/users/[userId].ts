@@ -5,8 +5,11 @@ import {
   findUserByIdD1,
   hashPassword,
   MIN_PASSWORD_LENGTH,
-  normalizeRole,
+  readRbacConfigD1,
   requireAuth,
+  resolveRoleDefinition,
+  resolveUserAccess,
+  saveRbacConfigD1,
   toPublicUser,
   validatePassword,
 } from '../../_shared/auth';
@@ -29,6 +32,7 @@ export const onRequestPatch = async (context: CfPagesContext<AuthEnv>) => {
   let body: {
     fullName?: unknown;
     role?: unknown;
+    roleId?: unknown;
     isActive?: unknown;
     password?: unknown;
   } = {};
@@ -44,22 +48,32 @@ export const onRequestPatch = async (context: CfPagesContext<AuthEnv>) => {
       return jsonResponse({ error: 'User not found.' }, 404);
     }
 
+    const rbacConfig = await readRbacConfigD1(context.env.DB);
+    const currentAccess = resolveUserAccess(target, rbacConfig);
+
     const nextFullName =
       typeof body.fullName === 'string' && body.fullName.trim()
         ? body.fullName.trim().slice(0, 120)
         : target.fullName;
 
-    const nextRole =
-      body.role !== undefined ? normalizeRole(body.role) : target.role;
-    if (!nextRole) {
+    const requestedRoleKey =
+      body.roleId !== undefined
+        ? String(body.roleId || '').trim()
+        : body.role !== undefined
+          ? String(body.role || '').trim()
+          : currentAccess.roleId;
+
+    const nextResolvedRole = resolveRoleDefinition(requestedRoleKey, rbacConfig);
+    if (!nextResolvedRole) {
       return jsonResponse({ error: 'Invalid role specified.' }, 400);
     }
 
+    const nextBaseRole = nextResolvedRole.baseRole;
     const nextIsActive =
       typeof body.isActive === 'boolean' ? body.isActive : target.isActive;
 
     // Prevent admin self-demotion or self-deactivation
-    if (target.id === auth.user.id && (nextRole !== 'admin' || !nextIsActive)) {
+    if (target.id === auth.user.id && (nextResolvedRole.id !== 'admin' || !nextIsActive)) {
       return jsonResponse(
         { error: 'You cannot remove your own admin role or deactivate your own account.' },
         400
@@ -67,7 +81,7 @@ export const onRequestPatch = async (context: CfPagesContext<AuthEnv>) => {
     }
 
     // Prevent removing the last active administrator
-    if (target.role === 'admin' && target.isActive && (nextRole !== 'admin' || !nextIsActive)) {
+    if (target.role === 'admin' && target.isActive && (nextBaseRole !== 'admin' || !nextIsActive)) {
       const activeAdmins = await countActiveAdminsD1(context.env.DB);
       if (activeAdmins <= 1) {
         return jsonResponse(
@@ -97,11 +111,32 @@ export const onRequestPatch = async (context: CfPagesContext<AuthEnv>) => {
        SET full_name = ?, role = ?, is_active = ?, password_hash = ?, updated_at = ?
        WHERE id = ?`
     )
-      .bind(nextFullName, nextRole, nextIsActive ? 1 : 0, nextPasswordHash, nowIso, target.id)
+      .bind(nextFullName, nextBaseRole, nextIsActive ? 1 : 0, nextPasswordHash, nowIso, target.id)
       .run();
 
-    // Revoke target's sessions if deactivated, role changed, or password reset (except current admin's own session if only resetting own name)
-    if (!nextIsActive || passwordChanged || nextRole !== target.role) {
+    const nextOverrides = { ...rbacConfig.userRoleOverrides };
+    let overridesChanged = false;
+    if (nextResolvedRole.isSystem) {
+      if (Object.prototype.hasOwnProperty.call(nextOverrides, target.id)) {
+        delete nextOverrides[target.id];
+        overridesChanged = true;
+      }
+    } else if (nextOverrides[target.id] !== nextResolvedRole.id) {
+      nextOverrides[target.id] = nextResolvedRole.id;
+      overridesChanged = true;
+    }
+
+    const activeConfig = overridesChanged
+      ? await saveRbacConfigD1(context.env.DB, {
+          ...rbacConfig,
+          userRoleOverrides: nextOverrides,
+        })
+      : rbacConfig;
+
+    const roleChanged = nextResolvedRole.id !== currentAccess.roleId || nextBaseRole !== target.role;
+
+    // Revoke target's sessions if deactivated, role changed, or password reset
+    if (!nextIsActive || passwordChanged || roleChanged) {
       await deleteUserSessionsD1(
         context.env.DB,
         target.id,
@@ -110,14 +145,17 @@ export const onRequestPatch = async (context: CfPagesContext<AuthEnv>) => {
     }
 
     return jsonResponse({
-      user: toPublicUser({
-        ...target,
-        fullName: nextFullName,
-        role: nextRole,
-        isActive: nextIsActive,
-        passwordHash: nextPasswordHash,
-        updatedAt: nowIso,
-      }),
+      user: toPublicUser(
+        {
+          ...target,
+          fullName: nextFullName,
+          role: nextBaseRole,
+          isActive: nextIsActive,
+          passwordHash: nextPasswordHash,
+          updatedAt: nowIso,
+        },
+        activeConfig
+      ),
       message: `Updated ${nextFullName}.`,
     });
   } catch (err) {
@@ -159,6 +197,16 @@ export const onRequestDelete = async (context: CfPagesContext<AuthEnv>) => {
 
     await deleteUserSessionsD1(context.env.DB, target.id);
     await context.env.DB.prepare('DELETE FROM users WHERE id = ?').bind(target.id).run();
+
+    const rbacConfig = await readRbacConfigD1(context.env.DB);
+    if (Object.prototype.hasOwnProperty.call(rbacConfig.userRoleOverrides, target.id)) {
+      const nextOverrides = { ...rbacConfig.userRoleOverrides };
+      delete nextOverrides[target.id];
+      await saveRbacConfigD1(context.env.DB, {
+        ...rbacConfig,
+        userRoleOverrides: nextOverrides,
+      });
+    }
 
     return jsonResponse({
       deleted: true,

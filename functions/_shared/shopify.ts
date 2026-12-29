@@ -7,6 +7,7 @@ export interface D1PreparedStatement {
 
 export interface D1Database {
   prepare(query: string): D1PreparedStatement;
+  batch?(statements: D1PreparedStatement[]): Promise<unknown[]>;
 }
 
 export interface ShopifyEnv {
@@ -75,13 +76,13 @@ export const SAFE_API_VERSION_REGEX = /^\d{4}-\d{2}$/;
 export const SAFE_ORDER_ID_REGEX = /^[a-zA-Z0-9_-]{1,64}$/;
 export const SAFE_SKU_REGEX = /^[a-zA-Z0-9._-]{1,64}$/;
 export const SAFE_HOST_REGEX = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.myshopify\.com$/;
-export const SAFE_PAGE_INFO_REGEX = /^[a-zA-Z0-9._=-]{1,512}$/;
+export const SAFE_PAGE_INFO_REGEX = /^[a-zA-Z0-9._+/=-]{1,512}$/;
 
 export function extractNextPageInfo(linkHeader: string | null | undefined): string | null {
   if (!linkHeader) return null;
   const parts = linkHeader.split(',');
   for (const part of parts) {
-    if (!/;\s*rel="next"/i.test(part)) continue;
+    if (!/;\s*rel=["']?next["']?(?:\s*;|\s*$)/i.test(part)) continue;
     const match = part.match(/<([^>]+)>/);
     if (!match?.[1]) continue;
     try {

@@ -6,7 +6,7 @@ import {
   findUserByEmailD1,
   hashPassword,
   normalizeEmail,
-  ROLE_PERMISSIONS,
+  readRbacConfigD1,
   toPublicUser,
   verifyPassword,
 } from '../../_shared/auth';
@@ -94,11 +94,13 @@ export const onRequestPost = async (context: CfPagesContext<AuthEnv>) => {
 
     const session = await createSessionD1(context.env.DB, user.id);
     const updatedUser = { ...user, lastLoginAt: nowIso, updatedAt: nowIso };
+    const rbacConfig = await readRbacConfigD1(context.env.DB);
+    const publicUser = toPublicUser(updatedUser, rbacConfig);
     return jsonResponse({
       token: session.token,
       expiresAt: session.expiresAt,
-      user: toPublicUser(updatedUser),
-      permissions: ROLE_PERMISSIONS[updatedUser.role],
+      user: publicUser,
+      permissions: publicUser.permissions,
     });
   } catch (err) {
     return jsonResponse(

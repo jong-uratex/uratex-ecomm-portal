@@ -30,8 +30,8 @@ import {
   WarehouseHub,
   WebhookEventSummary,
 } from './types/portal';
-import { loginWithPassword, logoutSession, setOnUnauthorized } from './utils/authApi';
-import { canAccessView, hasPermission } from './utils/rbac';
+import { fetchCurrentUser, fetchRbacConfig, loginWithPassword, logoutSession, setOnUnauthorized } from './utils/authApi';
+import { canAccessView, hasPermission, setActiveRbacConfig } from './utils/rbac';
 import {
   applyAuditCommit,
   applyHubTransfer,
@@ -78,11 +78,19 @@ export default function App() {
   const [shopifyStatus, setShopifyStatus] = useState<ShopifyStatusResponse | null>(null);
   const [credentialsStatus, setCredentialsStatus] = useState<ShopifyCredentialsStatus | null>(null);
   const [d1Bound, setD1Bound] = useState(false);
+  const [d1SaveStatus, setD1SaveStatus] = useState<'idle' | 'saving' | 'saved' | 'error'>('idle');
+  const [d1SaveError, setD1SaveError] = useState<string | null>(null);
   const [webhookEvents, setWebhookEvents] = useState<WebhookEventSummary[]>([]);
   const [isSyncing, setIsSyncing] = useState(false);
   const [syncProgressLabel, setSyncProgressLabel] = useState<string>('Syncing...');
   const [toastMessage, setToastMessage] = useState<string | null>(null);
   const d1HydratedRef = useRef(false);
+  const portalStateRef = useRef<PortalState>(portalState);
+  const lastSavedStateRef = useRef<PortalState | null>(null);
+
+  useEffect(() => {
+    portalStateRef.current = portalState;
+  }, [portalState]);
 
   const notify = useCallback((msg: string) => {
     setToastMessage(msg);
@@ -110,6 +118,7 @@ export default function App() {
 
   const handleLogout = useCallback(async () => {
     await logoutSession();
+    setActiveRbacConfig(null);
     setCurrentUser(null);
     setShopifyStatus(null);
     setCredentialsStatus(null);
@@ -124,7 +133,7 @@ export default function App() {
   const handleNavigate = useCallback(
     (view: PortalView) => {
       if (!currentUser) return;
-      if (!canAccessView(currentUser.role, view)) {
+      if (!canAccessView(currentUser, view)) {
         notify('You do not have permission to open that section.');
         return;
       }
@@ -141,7 +150,7 @@ export default function App() {
 
   // Always mirror workspace changes locally when signed in with write permission
   useEffect(() => {
-    if (!currentUser || !hasPermission(currentUser.role, 'workspace:write')) return;
+    if (!currentUser || !hasPermission(currentUser, 'workspace:write')) return;
     savePortalState(portalState);
   }, [portalState, currentUser]);
 
@@ -154,37 +163,85 @@ export default function App() {
       if (!active) return;
       setD1Bound(ws.d1Bound);
       setWebhookEvents(ws.webhookEvents);
-      if (ws.d1Bound && ws.state) {
-        setPortalState(hydratePortalState(ws.state));
+      if (ws.error) {
+        setD1SaveStatus('error');
+        setD1SaveError(ws.error);
+        notify(`Cloudflare D1 load error: ${ws.error}`);
+      } else if (ws.d1Bound && ws.state) {
+        const hydrated = hydratePortalState(ws.state);
+        lastSavedStateRef.current = hydrated;
+        portalStateRef.current = hydrated;
+        setPortalState(hydrated);
+        setD1SaveStatus('saved');
+        setD1SaveError(null);
       }
       d1HydratedRef.current = true;
     })();
     return () => {
       active = false;
     };
-  }, [currentUser]);
+  }, [currentUser, notify]);
+
+  // Load active RBAC config after sign-in
+  useEffect(() => {
+    if (!currentUser) return;
+    let active = true;
+    void (async () => {
+      try {
+        const config = await fetchRbacConfig();
+        if (!active) return;
+        setActiveRbacConfig(config);
+      } catch {
+        // Keep default RBAC role definitions if endpoint unavailable
+      }
+    })();
+    return () => {
+      active = false;
+    };
+  }, [currentUser?.id]);
 
   // Debounced PUT /api/workspace when D1 is bound and user can write
   useEffect(() => {
     if (!currentUser || !d1Bound || !d1HydratedRef.current) return;
-    if (!hasPermission(currentUser.role, 'workspace:write')) return;
+    if (!hasPermission(currentUser, 'workspace:write')) return;
+    if (lastSavedStateRef.current === portalState) return;
+    const targetState = portalState;
     const timer = window.setTimeout(() => {
-      void saveWorkspaceD1(portalState);
-    }, 1200);
+      void (async () => {
+        setD1SaveStatus('saving');
+        const res = await saveWorkspaceD1(targetState);
+        if (res.saved) {
+          lastSavedStateRef.current = targetState;
+          setD1SaveStatus('saved');
+          setD1SaveError(null);
+        } else if (res.d1Bound) {
+          setD1SaveStatus('error');
+          setD1SaveError(res.error || 'Failed to save workspace to Cloudflare D1.');
+          notify(res.error || 'Failed to save workspace to Cloudflare D1.');
+        }
+      })();
+    }, 1000);
     return () => window.clearTimeout(timer);
-  }, [portalState, d1Bound, currentUser]);
+  }, [portalState, d1Bound, currentUser, notify]);
 
   const refreshShopifyStatus = useCallback(async () => {
     if (!currentUser) return;
     const status = await fetchShopifyStatus();
     setShopifyStatus(status);
-    if (hasPermission(currentUser.role, 'shopify:credentials')) {
+    if (hasPermission(currentUser, 'shopify:credentials')) {
       const creds = await fetchShopifyCredentials();
       setCredentialsStatus(creds);
     } else {
       setCredentialsStatus(null);
     }
   }, [currentUser]);
+
+  const handleRbacUpdated = useCallback(async () => {
+    const refreshed = await fetchCurrentUser();
+    if (refreshed) {
+      setCurrentUser(refreshed);
+    }
+  }, []);
 
   useEffect(() => {
     if (!currentUser) return;
@@ -238,10 +295,12 @@ export default function App() {
         setSyncProgressLabel(label);
       });
       const nowIso = result.syncedAt || new Date().toISOString();
-      setPortalState((prev) => {
-        if (!result.live) {
-          return { ...prev, lastSyncedAt: nowIso };
-        }
+      const prev = portalStateRef.current;
+
+      let nextState: PortalState;
+      if (!result.live) {
+        nextState = { ...prev, lastSyncedAt: nowIso };
+      } else {
         const incomingOrders = result.orders as Order[];
         const incomingOrderIds = new Set(incomingOrders.map((o) => o.id));
         const mergedOrders =
@@ -280,14 +339,37 @@ export default function App() {
           mergedInventory = Array.from(deduped.values());
         }
 
-        return {
+        nextState = {
           ...prev,
           orders: mergedOrders,
           inventory: mergedInventory,
           lastSyncedAt: nowIso,
         };
-      });
-      notify(result.message);
+      }
+
+      portalStateRef.current = nextState;
+      setPortalState(nextState);
+
+      if (d1Bound && currentUser && hasPermission(currentUser, 'workspace:write')) {
+        setSyncProgressLabel('Saving to D1...');
+        setD1SaveStatus('saving');
+        const saveRes = await saveWorkspaceD1(nextState);
+        if (saveRes.saved) {
+          lastSavedStateRef.current = nextState;
+          setD1SaveStatus('saved');
+          setD1SaveError(null);
+          notify(`${result.message} Saved to Cloudflare D1.`);
+        } else if (saveRes.d1Bound) {
+          setD1SaveStatus('error');
+          setD1SaveError(saveRes.error || 'Failed to save synced orders to Cloudflare D1.');
+          notify(`${result.message} Warning: D1 save failed — ${saveRes.error || 'unknown error'}`);
+        } else {
+          notify(result.message);
+        }
+      } else {
+        notify(result.message);
+      }
+
       await refreshShopifyStatus();
     } catch (err) {
       notify(err instanceof Error ? err.message : 'Unable to reach Shopify sync endpoint.');
@@ -295,7 +377,7 @@ export default function App() {
       setIsSyncing(false);
       setSyncProgressLabel('Syncing...');
     }
-  }, [notify, refreshShopifyStatus]);
+  }, [notify, refreshShopifyStatus, d1Bound, currentUser]);
 
   const handleUpdateOrder = useCallback(
     async (
@@ -1049,7 +1131,7 @@ export default function App() {
     return <LoginView onLogin={handleLogin} notice={authNotice} />;
   }
 
-  const canSync = hasPermission(currentUser.role, 'shopify:sync');
+  const canSync = hasPermission(currentUser, 'shopify:sync');
   const headerAction =
     activeView === 'inquiries'
       ? { label: 'View orders', onClick: () => handleNavigate('orders') }
@@ -1067,6 +1149,8 @@ export default function App() {
       openRmaCount={openRmaCount}
       lowStockCount={kpis.lowStockSkus}
       d1Bound={d1Bound}
+      d1SaveStatus={d1SaveStatus}
+      d1SaveError={d1SaveError}
       shopifyStatus={shopifyStatus}
       toastMessage={toastMessage}
       onDismissToast={() => setToastMessage(null)}
@@ -1191,11 +1275,16 @@ export default function App() {
         />
       )}
 
-      {activeView === 'users' && hasPermission(currentUser.role, 'users:manage') && (
-        <UsersView currentUser={currentUser} onNotify={notify} />
-      )}
+      {activeView === 'users' &&
+        (hasPermission(currentUser, 'users:manage') || hasPermission(currentUser, 'roles:manage')) && (
+          <UsersView
+            currentUser={currentUser}
+            onNotify={notify}
+            onRbacUpdated={() => void handleRbacUpdated()}
+          />
+        )}
 
-      {activeView === 'settings' && hasPermission(currentUser.role, 'settings:view') && (
+      {activeView === 'settings' && hasPermission(currentUser, 'settings:view') && (
         <SettingsView
           shopifyStatus={shopifyStatus}
           credentialsStatus={credentialsStatus}
@@ -1215,8 +1304,8 @@ export default function App() {
           onAddSampleData={handleAddSampleData}
           onRemoveSampleData={handleRemoveSampleData}
           onResetWorkspace={handleResetWorkspace}
-          canManageCredentials={hasPermission(currentUser.role, 'shopify:credentials')}
-          canResetWorkspace={hasPermission(currentUser.role, 'workspace:reset')}
+          canManageCredentials={hasPermission(currentUser, 'shopify:credentials')}
+          canResetWorkspace={hasPermission(currentUser, 'workspace:reset')}
         />
       )}
     </AppShell>

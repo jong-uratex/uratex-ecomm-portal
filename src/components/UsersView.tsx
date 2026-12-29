@@ -1,26 +1,39 @@
 import { FormEvent, useCallback, useEffect, useMemo, useState } from 'react';
-import { Check, Eye, EyeOff, KeyRound, Minus, Pencil, Plus, Search, Shield, Trash2, X } from 'lucide-react';
-import { AuthUser, UserRole } from '../types/portal';
+import {
+  Eye,
+  EyeOff,
+  KeyRound,
+  Pencil,
+  Plus,
+  Search,
+  Shield,
+  Trash2,
+  Users,
+  X,
+} from 'lucide-react';
+import { AuthUser, RbacRoleDefinition, UserRole } from '../types/portal';
 import {
   createPortalUser,
   deletePortalUser,
+  fetchRbacConfig,
   fetchUsers,
+  saveRbacConfig,
   updatePortalUser,
 } from '../utils/authApi';
 import { formatDateTime } from '../utils/portalLogic';
 import {
+  DEFAULT_RBAC_ROLES,
+  getRoleDisplayLabel,
   hasPermission,
-  RBAC_MATRIX_ROWS,
-  ROLE_DESCRIPTIONS,
-  ROLE_LABELS,
+  setActiveRbacConfig,
 } from '../utils/rbac';
+import { RbacMatrixPanel } from './RbacMatrixPanel';
 
 interface UsersViewProps {
   currentUser: AuthUser;
   onNotify: (message: string) => void;
+  onRbacUpdated?: () => void;
 }
-
-const ALL_ROLES: UserRole[] = ['admin', 'manager', 'agent', 'viewer'];
 
 const ROLE_TEXT_COLOR: Record<UserRole, string> = {
   admin: 'text-[#0B3B8C]',
@@ -39,17 +52,27 @@ function generateStrongTempPassword(): string {
   return out;
 }
 
-export function UsersView({ currentUser, onNotify }: UsersViewProps) {
+export function UsersView({ currentUser, onNotify, onRbacUpdated }: UsersViewProps) {
+  const canManageUsers = hasPermission(currentUser, 'users:manage');
+  const canManageRoles = hasPermission(currentUser, 'roles:manage');
+
+  const [activeTab, setActiveTab] = useState<'users' | 'matrix'>(() =>
+    canManageUsers ? 'users' : 'matrix'
+  );
   const [users, setUsers] = useState<AuthUser[]>([]);
+  const [roles, setRoles] = useState<RbacRoleDefinition[]>(DEFAULT_RBAC_ROLES);
   const [loading, setLoading] = useState(true);
   const [loadError, setLoadError] = useState<string | null>(null);
+  const [rolesSaving, setRolesSaving] = useState(false);
   const [search, setSearch] = useState('');
-  const [roleFilter, setRoleFilter] = useState<'all' | UserRole>('all');
+  const [roleFilter, setRoleFilter] = useState<string>('all');
+
+  const [showCreateRoleModal, setShowCreateRoleModal] = useState(false);
 
   const [showAddModal, setShowAddModal] = useState(false);
   const [addFullName, setAddFullName] = useState('');
   const [addEmail, setAddEmail] = useState('');
-  const [addRole, setAddRole] = useState<UserRole>('agent');
+  const [addRoleId, setAddRoleId] = useState<string>('agent');
   const [addPassword, setAddPassword] = useState('');
   const [showAddPw, setShowAddPw] = useState(false);
   const [addSaving, setAddSaving] = useState(false);
@@ -57,7 +80,7 @@ export function UsersView({ currentUser, onNotify }: UsersViewProps) {
 
   const [editingUser, setEditingUser] = useState<AuthUser | null>(null);
   const [editFullName, setEditFullName] = useState('');
-  const [editRole, setEditRole] = useState<UserRole>('agent');
+  const [editRoleId, setEditRoleId] = useState<string>('agent');
   const [editIsActive, setEditIsActive] = useState(true);
   const [editPassword, setEditPassword] = useState('');
   const [showEditPw, setShowEditPw] = useState(false);
@@ -65,34 +88,44 @@ export function UsersView({ currentUser, onNotify }: UsersViewProps) {
   const [editError, setEditError] = useState<string | null>(null);
 
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
-  const [matrixOpen, setMatrixOpen] = useState(false);
 
-  const loadUsers = useCallback(async () => {
+  const loadData = useCallback(async () => {
     setLoading(true);
     setLoadError(null);
     try {
-      const list = await fetchUsers();
-      setUsers(list);
+      const [configRes, usersRes] = await Promise.all([
+        fetchRbacConfig().catch(() => null),
+        canManageUsers ? fetchUsers() : Promise.resolve([]),
+      ]);
+      if (configRes) {
+        setActiveRbacConfig(configRes);
+        setRoles(configRes.roles);
+      }
+      setUsers(usersRes);
     } catch (err) {
       setLoadError(err instanceof Error ? err.message : 'Unable to load user directory.');
     } finally {
       setLoading(false);
     }
-  }, []);
+  }, [canManageUsers]);
 
   useEffect(() => {
-    void loadUsers();
-  }, [loadUsers]);
+    void loadData();
+  }, [loadData]);
+
+  const roleMap = useMemo(() => new Map(roles.map((r) => [r.id, r])), [roles]);
 
   const filteredUsers = useMemo(() => {
     const q = search.trim().toLowerCase();
     return users.filter((u) => {
-      if (roleFilter !== 'all' && u.role !== roleFilter) return false;
+      const effectiveRoleId = u.roleId || u.role;
+      if (roleFilter !== 'all' && effectiveRoleId !== roleFilter) return false;
       if (!q) return true;
+      const roleLabel = getRoleDisplayLabel(u).toLowerCase();
       return (
         u.fullName.toLowerCase().includes(q) ||
         u.email.toLowerCase().includes(q) ||
-        ROLE_LABELS[u.role].toLowerCase().includes(q)
+        roleLabel.includes(q)
       );
     });
   }, [users, search, roleFilter]);
@@ -103,10 +136,34 @@ export function UsersView({ currentUser, onNotify }: UsersViewProps) {
     [users]
   );
 
+  const handleSaveRoles = useCallback(
+    async (nextRoles: RbacRoleDefinition[], successMessage?: string): Promise<boolean> => {
+      setRolesSaving(true);
+      try {
+        const res = await saveRbacConfig(nextRoles);
+        setActiveRbacConfig(res.config);
+        setRoles(res.config.roles);
+        if (canManageUsers) {
+          const refreshedUsers = await fetchUsers();
+          setUsers(refreshedUsers);
+        }
+        onRbacUpdated?.();
+        onNotify(successMessage || res.message);
+        return true;
+      } catch (err) {
+        onNotify(err instanceof Error ? err.message : 'Failed to save RBAC roles.');
+        return false;
+      } finally {
+        setRolesSaving(false);
+      }
+    },
+    [canManageUsers, onNotify, onRbacUpdated]
+  );
+
   const openAdd = () => {
     setAddFullName('');
     setAddEmail('');
-    setAddRole('agent');
+    setAddRoleId(roles.some((r) => r.id === 'agent') ? 'agent' : roles[0]?.id || 'viewer');
     setAddPassword('');
     setShowAddPw(false);
     setAddError(null);
@@ -118,10 +175,12 @@ export function UsersView({ currentUser, onNotify }: UsersViewProps) {
     setAddError(null);
     setAddSaving(true);
     try {
+      const selectedRole = roleMap.get(addRoleId);
       const res = await createPortalUser({
         fullName: addFullName.trim(),
         email: addEmail.trim(),
-        role: addRole,
+        role: selectedRole?.baseRole || 'viewer',
+        roleId: selectedRole?.id || addRoleId,
         password: addPassword,
       });
       setUsers((prev) => [...prev, res.user]);
@@ -137,7 +196,7 @@ export function UsersView({ currentUser, onNotify }: UsersViewProps) {
   const openEdit = (user: AuthUser) => {
     setEditingUser(user);
     setEditFullName(user.fullName);
-    setEditRole(user.role);
+    setEditRoleId(user.roleId || user.role);
     setEditIsActive(user.isActive);
     setEditPassword('');
     setShowEditPw(false);
@@ -150,9 +209,17 @@ export function UsersView({ currentUser, onNotify }: UsersViewProps) {
     setEditError(null);
     setEditSaving(true);
     try {
-      const payload: { fullName?: string; role?: UserRole; isActive?: boolean; password?: string } = {
+      const selectedRole = roleMap.get(editRoleId);
+      const payload: {
+        fullName?: string;
+        role?: UserRole;
+        roleId?: string;
+        isActive?: boolean;
+        password?: string;
+      } = {
         fullName: editFullName.trim(),
-        role: editRole,
+        role: selectedRole?.baseRole || editingUser.role,
+        roleId: selectedRole?.id || editRoleId,
         isActive: editIsActive,
       };
       if (editPassword.length > 0) {
@@ -180,219 +247,283 @@ export function UsersView({ currentUser, onNotify }: UsersViewProps) {
     }
   };
 
+  const selectedAddRole = roleMap.get(addRoleId);
+  const selectedEditRole = roleMap.get(editRoleId);
+
   return (
-    <div className="space-y-6 max-w-5xl">
-      {/* Top summary & Add action */}
-      <section className="bg-white border border-slate-200 rounded-lg p-6 space-y-5">
-        <div className="flex flex-col sm:flex-row sm:items-start justify-between gap-4">
-          <div>
-            <h2 className="text-base font-semibold text-slate-900">Portal users &amp; access roles</h2>
-            <p className="text-xs text-slate-500 mt-1">
-              Only administrators can add, update, reset passwords, or remove user accounts.
-            </p>
-          </div>
-          <div className="flex items-center gap-2 shrink-0">
+    <div className="space-y-5 max-w-6xl">
+      {/* Top tab bar matching reference layout */}
+      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+        <div
+          role="tablist"
+          aria-label="User and access management views"
+          className="inline-flex items-center p-1 bg-slate-100 border border-slate-200 rounded-xl w-fit"
+        >
+          {canManageUsers && (
             <button
               type="button"
-              onClick={() => setMatrixOpen((prev) => !prev)}
-              className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium text-slate-700 bg-white border border-slate-200 rounded-lg hover:bg-slate-50 whitespace-nowrap"
+              role="tab"
+              aria-selected={activeTab === 'users'}
+              onClick={() => setActiveTab('users')}
+              className={`inline-flex items-center gap-2 px-3.5 py-2 text-xs font-semibold rounded-lg transition-colors whitespace-nowrap ${
+                activeTab === 'users'
+                  ? 'bg-white text-slate-900 border border-slate-900 shadow-xs'
+                  : 'text-slate-600 hover:text-slate-900 border border-transparent'
+              }`}
             >
-              <Shield className="w-3.5 h-3.5" />
-              {matrixOpen ? 'Hide role matrix' : 'View role matrix'}
+              <Users className="w-3.5 h-3.5" aria-hidden="true" />
+              Users &amp; Roles ({users.length})
             </button>
+          )}
+          <button
+            type="button"
+            role="tab"
+            aria-selected={activeTab === 'matrix'}
+            onClick={() => setActiveTab('matrix')}
+            className={`inline-flex items-center gap-2 px-3.5 py-2 text-xs font-semibold rounded-lg transition-colors whitespace-nowrap ${
+              activeTab === 'matrix'
+                ? 'bg-white text-slate-900 border border-slate-900 shadow-xs'
+                : 'text-slate-600 hover:text-slate-900 border border-transparent'
+            }`}
+          >
+            <Shield className="w-3.5 h-3.5" aria-hidden="true" />
+            RBAC Matrix
+          </button>
+        </div>
+
+        <div className="flex items-center gap-2 shrink-0">
+          {activeTab === 'users' && canManageUsers && (
             <button
               type="button"
               onClick={openAdd}
-              className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium text-white bg-[#0B3B8C] hover:bg-[#082B66] rounded-lg whitespace-nowrap"
+              className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-semibold text-white bg-[#0B3B8C] hover:bg-[#082B66] rounded-lg whitespace-nowrap"
             >
-              <Plus className="w-3.5 h-3.5" />
+              <Plus className="w-3.5 h-3.5" aria-hidden="true" />
               Add user
             </button>
-          </div>
+          )}
+          {activeTab === 'matrix' && canManageRoles && (
+            <button
+              type="button"
+              onClick={() => setShowCreateRoleModal(true)}
+              className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-semibold text-white bg-[#0B3B8C] hover:bg-[#082B66] rounded-lg whitespace-nowrap"
+            >
+              <Plus className="w-3.5 h-3.5" aria-hidden="true" />
+              New Custom Role
+            </button>
+          )}
         </div>
+      </div>
 
-        <div className="grid grid-cols-3 gap-4 pt-4 border-t border-slate-200">
-          <div>
-            <p className="text-xs text-slate-500">Total accounts</p>
-            <p className="text-xl font-bold font-mono text-slate-900 mt-0.5 tabular-nums">{users.length}</p>
-          </div>
-          <div>
-            <p className="text-xs text-slate-500">Active users</p>
-            <p className="text-xl font-bold font-mono text-emerald-700 mt-0.5 tabular-nums">{activeCount}</p>
-          </div>
-          <div>
-            <p className="text-xs text-slate-500">Active admins</p>
-            <p className="text-xl font-bold font-mono text-[#0B3B8C] mt-0.5 tabular-nums">{adminCount}</p>
-          </div>
-        </div>
+      {activeTab === 'matrix' ? (
+        <RbacMatrixPanel
+          roles={roles}
+          users={users}
+          canEditRoles={canManageRoles}
+          saving={rolesSaving}
+          showCreateModal={showCreateRoleModal}
+          onCloseCreateModal={() => setShowCreateRoleModal(false)}
+          onSaveRoles={handleSaveRoles}
+        />
+      ) : (
+        <div className="space-y-5">
+          {/* Summary metrics */}
+          <section className="bg-white border border-slate-200 rounded-xl p-5">
+            <div className="flex flex-col sm:flex-row sm:items-start justify-between gap-4">
+              <div>
+                <h2 className="text-base font-semibold text-slate-900">Portal users &amp; access roles</h2>
+                <p className="text-xs text-slate-500 mt-1">
+                  Manage team accounts, reset passwords, and assign system or custom RBAC roles.
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setActiveTab('matrix')}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-slate-700 bg-white border border-slate-200 rounded-lg hover:bg-slate-50 whitespace-nowrap shrink-0"
+              >
+                <Shield className="w-3.5 h-3.5" aria-hidden="true" />
+                Configure RBAC Matrix
+              </button>
+            </div>
 
-        {matrixOpen && (
-          <div className="pt-4 border-t border-slate-200 overflow-x-auto">
-            <table className="w-full text-xs text-left">
-              <thead>
-                <tr className="text-slate-500 border-b border-slate-200">
-                  <th className="py-2 pr-4 font-medium">Capability</th>
-                  {ALL_ROLES.map((r) => (
-                    <th key={r} className="py-2 px-3 font-semibold text-center whitespace-nowrap">
-                      {ROLE_LABELS[r]}
-                    </th>
-                  ))}
-                </tr>
-              </thead>
-              <tbody className="divide-y divide-slate-100">
-                {RBAC_MATRIX_ROWS.map((row) => (
-                  <tr key={row.permission}>
-                    <td className="py-2 pr-4 text-slate-700">{row.label}</td>
-                    {ALL_ROLES.map((r) => (
-                      <td key={r} className="py-2 px-3 text-center">
-                        {hasPermission(r, row.permission) ? (
-                          <Check className="w-4 h-4 text-emerald-600 inline-block" aria-label="Allowed" />
-                        ) : (
-                          <Minus className="w-4 h-4 text-slate-300 inline-block" aria-label="Not allowed" />
-                        )}
-                      </td>
-                    ))}
-                  </tr>
+            <div className="grid grid-cols-2 sm:grid-cols-4 gap-4 pt-4 mt-4 border-t border-slate-200">
+              <div>
+                <p className="text-xs text-slate-500">Total accounts</p>
+                <p className="text-xl font-bold font-mono text-slate-900 mt-0.5 tabular-nums">
+                  {users.length}
+                </p>
+              </div>
+              <div>
+                <p className="text-xs text-slate-500">Active users</p>
+                <p className="text-xl font-bold font-mono text-emerald-700 mt-0.5 tabular-nums">
+                  {activeCount}
+                </p>
+              </div>
+              <div>
+                <p className="text-xs text-slate-500">Active admins</p>
+                <p className="text-xl font-bold font-mono text-[#0B3B8C] mt-0.5 tabular-nums">
+                  {adminCount}
+                </p>
+              </div>
+              <div>
+                <p className="text-xs text-slate-500">Defined roles</p>
+                <p className="text-xl font-bold font-mono text-slate-900 mt-0.5 tabular-nums">
+                  {roles.length}
+                </p>
+              </div>
+            </div>
+          </section>
+
+          {/* Directory Table */}
+          <section className="bg-white border border-slate-200 rounded-xl overflow-hidden">
+            <div className="px-5 py-4 border-b border-slate-200 flex flex-col sm:flex-row sm:items-center gap-3 justify-between">
+              <div className="relative flex-1 max-w-sm">
+                <Search className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
+                <input
+                  type="text"
+                  value={search}
+                  onChange={(e) => setSearch(e.target.value)}
+                  placeholder="Search by name, email, or role..."
+                  aria-label="Search portal users"
+                  className="w-full pl-9 pr-3 py-2 text-xs bg-slate-50 border border-slate-200 rounded-lg focus:outline-none focus:bg-white focus:ring-2 focus:ring-[#0B3B8C]/20 focus:border-[#0B3B8C]"
+                />
+              </div>
+              <select
+                value={roleFilter}
+                onChange={(e) => setRoleFilter(e.target.value)}
+                aria-label="Filter users by role"
+                className="px-3 py-2 text-xs bg-white border border-slate-200 rounded-lg"
+              >
+                <option value="all">All roles</option>
+                {roles.map((r) => (
+                  <option key={r.id} value={r.id}>
+                    {r.name}
+                  </option>
                 ))}
-              </tbody>
-            </table>
-          </div>
-        )}
-      </section>
+              </select>
+            </div>
 
-      {/* Filter & Directory Table */}
-      <section className="bg-white border border-slate-200 rounded-lg overflow-hidden">
-        <div className="px-5 py-4 border-b border-slate-200 flex flex-col sm:flex-row sm:items-center gap-3 justify-between">
-          <div className="relative flex-1 max-w-sm">
-            <Search className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
-            <input
-              type="text"
-              value={search}
-              onChange={(e) => setSearch(e.target.value)}
-              placeholder="Search by name, email, or role..."
-              aria-label="Search portal users"
-              className="w-full pl-9 pr-3 py-2 text-xs bg-slate-50 border border-slate-200 rounded-lg focus:outline-none focus:bg-white focus:ring-2 focus:ring-[#0B3B8C]/20 focus:border-[#0B3B8C]"
-            />
-          </div>
-          <select
-            value={roleFilter}
-            onChange={(e) => setRoleFilter(e.target.value as 'all' | UserRole)}
-            aria-label="Filter users by role"
-            className="px-3 py-2 text-xs bg-white border border-slate-200 rounded-lg"
-          >
-            <option value="all">All roles</option>
-            {ALL_ROLES.map((r) => (
-              <option key={r} value={r}>
-                {ROLE_LABELS[r]}
-              </option>
-            ))}
-          </select>
-        </div>
+            {loadError && (
+              <div
+                role="alert"
+                className="px-6 py-4 text-xs text-rose-700 bg-rose-50 border-b border-rose-200"
+              >
+                {loadError}
+              </div>
+            )}
 
-        {loadError && (
-          <div role="alert" className="px-6 py-4 text-xs text-rose-700 bg-rose-50 border-b border-rose-200">
-            {loadError}
-          </div>
-        )}
-
-        <div className="overflow-x-auto">
-          <table className="w-full text-left text-xs">
-            <thead className="bg-slate-50 border-b border-slate-200 text-slate-500">
-              <tr>
-                <th className="px-5 py-3 font-medium">User</th>
-                <th className="px-4 py-3 font-medium">Role</th>
-                <th className="px-4 py-3 font-medium">Status</th>
-                <th className="px-4 py-3 font-medium">Last sign-in</th>
-                <th className="px-5 py-3 font-medium text-right">Actions</th>
-              </tr>
-            </thead>
-            <tbody className="divide-y divide-slate-100">
-              {loading ? (
-                <tr>
-                  <td colSpan={5} className="px-5 py-8 text-center text-slate-500">
-                    Loading user directory...
-                  </td>
-                </tr>
-              ) : filteredUsers.length === 0 ? (
-                <tr>
-                  <td colSpan={5} className="px-5 py-8 text-center text-slate-500">
-                    No matching accounts found.
-                  </td>
-                </tr>
-              ) : (
-                filteredUsers.map((user) => {
-                  const isSelf = user.id === currentUser.id;
-                  return (
-                    <tr key={user.id} className="hover:bg-slate-50/70">
-                      <td className="px-5 py-3.5">
-                        <p className="font-semibold text-slate-900">
-                          {user.fullName}
-                          {isSelf && <span className="ml-2 text-[11px] font-normal text-slate-500">(You)</span>}
-                        </p>
-                        <p className="font-mono text-[11px] text-slate-500 mt-0.5">{user.email}</p>
-                      </td>
-                      <td className="px-4 py-3.5 whitespace-nowrap">
-                        <span className={`font-semibold ${ROLE_TEXT_COLOR[user.role]}`}>
-                          {ROLE_LABELS[user.role]}
-                        </span>
-                      </td>
-                      <td className="px-4 py-3.5 whitespace-nowrap">
-                        <span className={user.isActive ? 'text-emerald-700 font-medium' : 'text-rose-700 font-medium'}>
-                          {user.isActive ? 'Active' : 'Inactive'}
-                        </span>
-                      </td>
-                      <td className="px-4 py-3.5 text-slate-600 whitespace-nowrap">
-                        {user.lastLoginAt ? formatDateTime(user.lastLoginAt) : 'Never signed in'}
-                      </td>
-                      <td className="px-5 py-3.5 text-right whitespace-nowrap">
-                        {confirmDeleteId === user.id ? (
-                          <div className="inline-flex items-center gap-2">
-                            <button
-                              type="button"
-                              onClick={() => void handleDelete(user.id)}
-                              className="px-2.5 py-1 text-[11px] font-medium text-white bg-rose-700 rounded hover:bg-rose-800"
-                            >
-                              Confirm delete
-                            </button>
-                            <button
-                              type="button"
-                              onClick={() => setConfirmDeleteId(null)}
-                              className="px-2 py-1 text-[11px] font-medium text-slate-600 hover:text-slate-900"
-                            >
-                              Cancel
-                            </button>
-                          </div>
-                        ) : (
-                          <div className="inline-flex items-center gap-1">
-                            <button
-                              type="button"
-                              onClick={() => openEdit(user)}
-                              aria-label={`Edit ${user.fullName}`}
-                              className="p-1.5 text-slate-500 hover:text-[#0B3B8C] hover:bg-slate-100 rounded-lg"
-                            >
-                              <Pencil className="w-3.5 h-3.5" />
-                            </button>
-                            {!isSelf && (
-                              <button
-                                type="button"
-                                onClick={() => setConfirmDeleteId(user.id)}
-                                aria-label={`Delete ${user.fullName}`}
-                                className="p-1.5 text-slate-400 hover:text-rose-700 hover:bg-rose-50 rounded-lg"
-                              >
-                                <Trash2 className="w-3.5 h-3.5" />
-                              </button>
-                            )}
-                          </div>
-                        )}
+            <div className="overflow-x-auto">
+              <table className="w-full text-left text-xs">
+                <thead className="bg-slate-50 border-b border-slate-200 text-slate-500">
+                  <tr>
+                    <th className="px-5 py-3 font-medium">User</th>
+                    <th className="px-4 py-3 font-medium">Role</th>
+                    <th className="px-4 py-3 font-medium">Status</th>
+                    <th className="px-4 py-3 font-medium">Last sign-in</th>
+                    <th className="px-5 py-3 font-medium text-right">Actions</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-100">
+                  {loading ? (
+                    <tr>
+                      <td colSpan={5} className="px-5 py-8 text-center text-slate-500">
+                        Loading user directory...
                       </td>
                     </tr>
-                  );
-                })
-              )}
-            </tbody>
-          </table>
+                  ) : filteredUsers.length === 0 ? (
+                    <tr>
+                      <td colSpan={5} className="px-5 py-8 text-center text-slate-500">
+                        No matching accounts found.
+                      </td>
+                    </tr>
+                  ) : (
+                    filteredUsers.map((user) => {
+                      const isSelf = user.id === currentUser.id;
+                      return (
+                        <tr key={user.id} className="hover:bg-slate-50/70">
+                          <td className="px-5 py-3.5">
+                            <p className="font-semibold text-slate-900">
+                              {user.fullName}
+                              {isSelf && (
+                                <span className="ml-2 text-[11px] font-normal text-slate-500">
+                                  (You)
+                                </span>
+                              )}
+                            </p>
+                            <p className="font-mono text-[11px] text-slate-500 mt-0.5">
+                              {user.email}
+                            </p>
+                          </td>
+                          <td className="px-4 py-3.5 whitespace-nowrap">
+                            <span className={`font-semibold ${ROLE_TEXT_COLOR[user.role]}`}>
+                              {getRoleDisplayLabel(user)}
+                            </span>
+                          </td>
+                          <td className="px-4 py-3.5 whitespace-nowrap">
+                            <span
+                              className={
+                                user.isActive
+                                  ? 'text-emerald-700 font-medium'
+                                  : 'text-rose-700 font-medium'
+                              }
+                            >
+                              {user.isActive ? 'Active' : 'Inactive'}
+                            </span>
+                          </td>
+                          <td className="px-4 py-3.5 text-slate-600 whitespace-nowrap">
+                            {user.lastLoginAt ? formatDateTime(user.lastLoginAt) : 'Never signed in'}
+                          </td>
+                          <td className="px-5 py-3.5 text-right whitespace-nowrap">
+                            {confirmDeleteId === user.id ? (
+                              <div className="inline-flex items-center gap-2">
+                                <button
+                                  type="button"
+                                  onClick={() => void handleDelete(user.id)}
+                                  className="px-2.5 py-1 text-[11px] font-medium text-white bg-rose-700 rounded hover:bg-rose-800"
+                                >
+                                  Confirm delete
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => setConfirmDeleteId(null)}
+                                  className="px-2 py-1 text-[11px] font-medium text-slate-600 hover:text-slate-900"
+                                >
+                                  Cancel
+                                </button>
+                              </div>
+                            ) : (
+                              <div className="inline-flex items-center gap-1">
+                                <button
+                                  type="button"
+                                  onClick={() => openEdit(user)}
+                                  aria-label={`Edit ${user.fullName}`}
+                                  className="p-1.5 text-slate-500 hover:text-[#0B3B8C] hover:bg-slate-100 rounded-lg"
+                                >
+                                  <Pencil className="w-3.5 h-3.5" />
+                                </button>
+                                {!isSelf && (
+                                  <button
+                                    type="button"
+                                    onClick={() => setConfirmDeleteId(user.id)}
+                                    aria-label={`Delete ${user.fullName}`}
+                                    className="p-1.5 text-slate-400 hover:text-rose-700 hover:bg-rose-50 rounded-lg"
+                                  >
+                                    <Trash2 className="w-3.5 h-3.5" />
+                                  </button>
+                                )}
+                              </div>
+                            )}
+                          </td>
+                        </tr>
+                      );
+                    })
+                  )}
+                </tbody>
+              </table>
+            </div>
+          </section>
         </div>
-      </section>
+      )}
 
       {/* Add User Modal */}
       {showAddModal && (
@@ -418,7 +549,10 @@ export function UsersView({ currentUser, onNotify }: UsersViewProps) {
             </div>
             <form onSubmit={(e) => void handleAddUser(e)} className="p-6 space-y-4">
               {addError && (
-                <div role="alert" className="px-3.5 py-2.5 rounded-lg bg-rose-50 border border-rose-200 text-rose-800 text-xs">
+                <div
+                  role="alert"
+                  className="px-3.5 py-2.5 rounded-lg bg-rose-50 border border-rose-200 text-rose-800 text-xs"
+                >
                   {addError}
                 </div>
               )}
@@ -459,17 +593,20 @@ export function UsersView({ currentUser, onNotify }: UsersViewProps) {
                 </label>
                 <select
                   id="add-role"
-                  value={addRole}
-                  onChange={(e) => setAddRole(e.target.value as UserRole)}
+                  value={addRoleId}
+                  onChange={(e) => setAddRoleId(e.target.value)}
                   className="w-full px-3 py-2 text-sm bg-white border border-slate-200 rounded-lg focus:outline-none focus:ring-2 focus:ring-[#0B3B8C]/20 focus:border-[#0B3B8C]"
                 >
-                  {ALL_ROLES.map((r) => (
-                    <option key={r} value={r}>
-                      {ROLE_LABELS[r]}
+                  {roles.map((r) => (
+                    <option key={r.id} value={r.id}>
+                      {r.name}
+                      {r.isSystem ? '' : ' (Custom)'}
                     </option>
                   ))}
                 </select>
-                <p className="text-[11px] text-slate-500 mt-1">{ROLE_DESCRIPTIONS[addRole]}</p>
+                {selectedAddRole && (
+                  <p className="text-[11px] text-slate-500 mt-1">{selectedAddRole.description}</p>
+                )}
               </div>
 
               <div>
@@ -560,7 +697,10 @@ export function UsersView({ currentUser, onNotify }: UsersViewProps) {
             </div>
             <form onSubmit={(e) => void handleSaveEdit(e)} className="p-6 space-y-4">
               {editError && (
-                <div role="alert" className="px-3.5 py-2.5 rounded-lg bg-rose-50 border border-rose-200 text-rose-800 text-xs">
+                <div
+                  role="alert"
+                  className="px-3.5 py-2.5 rounded-lg bg-rose-50 border border-rose-200 text-rose-800 text-xs"
+                >
                   {editError}
                 </div>
               )}
@@ -585,21 +725,22 @@ export function UsersView({ currentUser, onNotify }: UsersViewProps) {
                 </label>
                 <select
                   id="edit-role"
-                  value={editRole}
+                  value={editRoleId}
                   disabled={editingUser.id === currentUser.id}
-                  onChange={(e) => setEditRole(e.target.value as UserRole)}
+                  onChange={(e) => setEditRoleId(e.target.value)}
                   className="w-full px-3 py-2 text-sm bg-white border border-slate-200 rounded-lg disabled:bg-slate-50 disabled:text-slate-500"
                 >
-                  {ALL_ROLES.map((r) => (
-                    <option key={r} value={r}>
-                      {ROLE_LABELS[r]}
+                  {roles.map((r) => (
+                    <option key={r.id} value={r.id}>
+                      {r.name}
+                      {r.isSystem ? '' : ' (Custom)'}
                     </option>
                   ))}
                 </select>
                 <p className="text-[11px] text-slate-500 mt-1">
                   {editingUser.id === currentUser.id
                     ? 'You cannot change your own admin role.'
-                    : ROLE_DESCRIPTIONS[editRole]}
+                    : selectedEditRole?.description || ''}
                 </p>
               </div>
 
@@ -609,7 +750,7 @@ export function UsersView({ currentUser, onNotify }: UsersViewProps) {
                     type="checkbox"
                     checked={editIsActive}
                     onChange={(e) => setEditIsActive(e.target.checked)}
-                    className="rounded border-slate-300 text-[#0B3B8C]"
+                    className="rounded border-slate-300 accent-[#0B3B8C]"
                   />
                   Account is active (can sign in)
                 </label>

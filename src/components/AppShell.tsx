@@ -17,7 +17,7 @@ import {
 } from 'lucide-react';
 import { IMAGES, STORE_DOMAIN } from '../data/seedData';
 import { AuthUser, PortalView, ShopifyStatusResponse } from '../types/portal';
-import { canAccessView, hasPermission, ROLE_LABELS } from '../utils/rbac';
+import { canAccessView, getRoleDisplayLabel, hasPermission } from '../utils/rbac';
 
 interface AppShellProps {
   activeView: PortalView;
@@ -27,6 +27,8 @@ interface AppShellProps {
   openRmaCount: number;
   lowStockCount: number;
   d1Bound: boolean;
+  d1SaveStatus?: 'idle' | 'saving' | 'saved' | 'error';
+  d1SaveError?: string | null;
   shopifyStatus: ShopifyStatusResponse | null;
   toastMessage: string | null;
   onDismissToast: () => void;
@@ -102,6 +104,8 @@ export function AppShell({
   openRmaCount,
   lowStockCount,
   d1Bound,
+  d1SaveStatus = 'idle',
+  d1SaveError = null,
   shopifyStatus,
   toastMessage,
   onDismissToast,
@@ -154,7 +158,7 @@ export function AppShell({
 
       {/* Navigation */}
       <nav aria-label="Portal sections" className="flex-1 px-3 py-4 space-y-1 overflow-y-auto">
-        {NAV_ITEMS.filter((item) => canAccessView(currentUser.role, item.id)).map((item) => {
+        {NAV_ITEMS.filter((item) => canAccessView(currentUser, item.id)).map((item) => {
           const Icon = item.icon;
           const active = activeView === item.id;
           const badgeCount = countForNav(item.id);
@@ -191,7 +195,24 @@ export function AppShell({
       <div className="p-4 border-t border-slate-200 space-y-3 shrink-0">
         <div className="text-xs text-slate-500 space-y-0.5">
           <p className="font-medium text-slate-700 truncate">{STORE_DOMAIN}</p>
-          <p>{d1Bound ? 'Cloudflare D1 synced' : 'Local workspace mode'}</p>
+          <p
+            title={d1SaveError || undefined}
+            className={
+              d1SaveStatus === 'error'
+                ? 'text-rose-700 font-medium'
+                : d1SaveStatus === 'saving'
+                  ? 'text-amber-700'
+                  : undefined
+            }
+          >
+            {!d1Bound
+              ? 'Local workspace mode'
+              : d1SaveStatus === 'error'
+                ? 'D1 save failed'
+                : d1SaveStatus === 'saving'
+                  ? 'Saving to D1...'
+                  : 'Cloudflare D1 synced'}
+          </p>
           {shopifyStatus?.connected && <p className="text-emerald-700">Shopify live sync active</p>}
         </div>
         <div className="flex items-center gap-2.5 pt-2 border-t border-slate-100">
@@ -214,7 +235,7 @@ export function AppShell({
           )}
           <div className="min-w-0 flex-1">
             <p className="text-xs font-semibold text-slate-900 truncate">{currentUser.fullName}</p>
-            <p className="text-[11px] text-slate-500 truncate">{ROLE_LABELS[currentUser.role]}</p>
+            <p className="text-[11px] text-slate-500 truncate">{getRoleDisplayLabel(currentUser)}</p>
           </div>
         </div>
         <div className="flex items-center gap-1.5 pt-1">
@@ -298,7 +319,7 @@ export function AppShell({
               {headerActionLabel}
             </button>
           )}
-          {!headerActionLabel && !hasPermission(currentUser.role, 'workspace:write') && (
+          {!headerActionLabel && !hasPermission(currentUser, 'workspace:write') && (
             <span className="text-xs font-medium text-slate-500 whitespace-nowrap shrink-0">
               Read-only access
             </span>

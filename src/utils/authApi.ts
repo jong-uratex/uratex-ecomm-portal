@@ -1,4 +1,4 @@
-import { AuthSessionResponse, AuthUser, UserRole } from '../types/portal';
+import { AuthSessionResponse, AuthUser, RbacConfig, RbacRoleDefinition, UserRole } from '../types/portal';
 
 // Strictly held in JS memory only (never localStorage or sessionStorage).
 let inMemoryToken: string | null = null;
@@ -55,7 +55,12 @@ export async function loginWithPassword(email: string, password: string): Promis
     throw new Error(data.error || 'Invalid email address or password.');
   }
   setAuthToken(data.token);
-  return { token: data.token, expiresAt: data.expiresAt, user: data.user };
+  return {
+    token: data.token,
+    expiresAt: data.expiresAt,
+    user: data.user,
+    permissions: data.permissions,
+  };
 }
 
 export async function logoutSession(): Promise<void> {
@@ -92,6 +97,33 @@ export async function changeOwnPassword(
   return { message: data?.message || 'Password updated.' };
 }
 
+export async function fetchRbacConfig(): Promise<RbacConfig> {
+  const res = await authFetch('/api/roles');
+  const data = await readJson<{ config?: RbacConfig; error?: string }>(res);
+  if (!res.ok || data?.error || !data?.config) {
+    throw new Error(data?.error || 'Failed to load RBAC role configuration.');
+  }
+  return data.config;
+}
+
+export async function saveRbacConfig(
+  roles: RbacRoleDefinition[]
+): Promise<{ config: RbacConfig; message: string }> {
+  const res = await authFetch('/api/roles', {
+    method: 'PUT',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ roles }),
+  });
+  const data = await readJson<{ config?: RbacConfig; message?: string; error?: string }>(res);
+  if (!res.ok || data?.error || !data?.config) {
+    throw new Error(data?.error || 'Failed to save RBAC role configuration.');
+  }
+  return {
+    config: data.config,
+    message: data.message || 'RBAC roles and permissions saved.',
+  };
+}
+
 export async function fetchUsers(): Promise<AuthUser[]> {
   const res = await authFetch('/api/users');
   const data = await readJson<{ users?: AuthUser[]; error?: string }>(res);
@@ -105,6 +137,7 @@ export async function createPortalUser(payload: {
   email: string;
   fullName: string;
   role: UserRole;
+  roleId?: string;
   password: string;
 }): Promise<{ user: AuthUser; message: string }> {
   const res = await authFetch('/api/users', {
@@ -124,6 +157,7 @@ export async function updatePortalUser(
   payload: {
     fullName?: string;
     role?: UserRole;
+    roleId?: string;
     isActive?: boolean;
     password?: string;
   }

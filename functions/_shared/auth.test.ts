@@ -2,12 +2,18 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
   DEFAULT_ADMIN_SEED,
+  enforceAdminLockedPermissions,
   generateSessionToken,
   hashPassword,
   hashSessionToken,
   hasPermission,
+  LOCKED_ADMIN_PERMISSIONS,
   normalizeEmail,
+  normalizeRbacConfig,
   normalizeRole,
+  resolveUserAccess,
+  sanitizePermissions,
+  sanitizeRoleId,
   toPublicUser,
   validatePassword,
   verifyPassword,
@@ -68,10 +74,12 @@ test('session tokens are unique and SHA-256 hashed deterministically', async () 
 
 test('hasPermission enforces strict RBAC matrix across admin, manager, agent, and viewer', () => {
   assert.equal(hasPermission('admin', 'users:manage'), true);
+  assert.equal(hasPermission('admin', 'roles:manage'), true);
   assert.equal(hasPermission('admin', 'shopify:credentials'), true);
   assert.equal(hasPermission('admin', 'workspace:reset'), true);
 
   assert.equal(hasPermission('manager', 'users:manage'), false);
+  assert.equal(hasPermission('manager', 'roles:manage'), false);
   assert.equal(hasPermission('manager', 'shopify:credentials'), false);
   assert.equal(hasPermission('manager', 'workspace:reset'), false);
   assert.equal(hasPermission('manager', 'orders:refund'), true);
@@ -85,12 +93,13 @@ test('hasPermission enforces strict RBAC matrix across admin, manager, agent, an
   assert.equal(hasPermission('agent', 'settings:view'), false);
 
   assert.equal(hasPermission('viewer', 'workspace:read'), true);
+  assert.equal(hasPermission('viewer', 'analytics:view'), true);
   assert.equal(hasPermission('viewer', 'workspace:write'), false);
   assert.equal(hasPermission('viewer', 'orders:edit'), false);
   assert.equal(hasPermission('viewer', 'orders:fulfill'), false);
 });
 
-test('toPublicUser omits passwordHash completely', () => {
+test('toPublicUser omits passwordHash completely and includes resolved role metadata', () => {
   const pub = toPublicUser({
     id: 'usr-1',
     email: 'agent@uratex.com.ph',
@@ -105,4 +114,73 @@ test('toPublicUser omits passwordHash completely', () => {
   });
   assert.equal('passwordHash' in pub, false);
   assert.equal(pub.email, 'agent@uratex.com.ph');
+  assert.equal(pub.roleId, 'agent');
+  assert.equal(pub.roleName, 'CS Agent');
+  assert.ok(pub.permissions.includes('orders:fulfill'));
+});
+
+test('sanitizeRoleId, sanitizePermissions, and enforceAdminLockedPermissions protect against invalid inputs and lockout', () => {
+  assert.equal(sanitizeRoleId('Warehouse-Lead'), 'warehouse-lead');
+  assert.equal(sanitizeRoleId('a'), null);
+  assert.equal(sanitizeRoleId('bad role!'), null);
+  assert.equal(sanitizeRoleId('__proto__'), null);
+
+  assert.deepEqual(
+    sanitizePermissions(['workspace:read', 'bogus:perm', 'inventory:manage', 'workspace:read']),
+    ['workspace:read', 'inventory:manage']
+  );
+
+  const locked = enforceAdminLockedPermissions('admin', ['orders:edit']);
+  for (const perm of LOCKED_ADMIN_PERMISSIONS) {
+    assert.ok(locked.includes(perm), `admin must always keep ${perm}`);
+  }
+  assert.ok(locked.includes('orders:edit'));
+
+  const agentPerms = enforceAdminLockedPermissions('agent', ['orders:edit']);
+  assert.deepEqual(agentPerms, ['orders:edit']);
+});
+
+test('normalizeRbacConfig strips unsafe keys and resolves custom role overrides cleanly', () => {
+  const cfg = normalizeRbacConfig({
+    roles: [
+      {
+        id: 'admin',
+        name: 'Admin',
+        description: 'Super',
+        baseRole: 'admin',
+        permissions: ['orders:edit'],
+      },
+      {
+        id: 'warehouse-coord',
+        name: 'Warehouse Coordinator',
+        description: 'Stock and hub transfers',
+        baseRole: 'agent',
+        permissions: ['workspace:read', 'inventory:manage', 'inventory:transfer', 'not:real'],
+      },
+    ],
+    userRoleOverrides: {
+      'usr-wh-1': 'warehouse-coord',
+      'usr-bad-role': 'nonexistent',
+      __proto__: 'warehouse-coord',
+      constructor: 'warehouse-coord',
+      'usr-sys': 'admin',
+    },
+  });
+
+  const adminRole = cfg.roles.find((r) => r.id === 'admin');
+  assert.ok(adminRole?.permissions.includes('roles:manage'));
+  assert.ok(adminRole?.permissions.includes('users:manage'));
+
+  const whRole = cfg.roles.find((r) => r.id === 'warehouse-coord');
+  assert.equal(whRole?.isSystem, false);
+  assert.equal(whRole?.baseRole, 'agent');
+  assert.deepEqual(whRole?.permissions, ['workspace:read', 'inventory:manage', 'inventory:transfer']);
+
+  assert.deepEqual(Object.keys(cfg.userRoleOverrides), ['usr-wh-1']);
+
+  const access = resolveUserAccess({ id: 'usr-wh-1', role: 'agent' }, cfg);
+  assert.equal(access.roleId, 'warehouse-coord');
+  assert.equal(access.roleName, 'Warehouse Coordinator');
+  assert.ok(access.permissions.includes('inventory:transfer'));
+  assert.equal(access.permissions.includes('orders:refund'), false);
 });

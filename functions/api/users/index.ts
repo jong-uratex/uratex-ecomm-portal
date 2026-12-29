@@ -6,8 +6,10 @@ import {
   listUsersD1,
   MIN_PASSWORD_LENGTH,
   normalizeEmail,
-  normalizeRole,
+  readRbacConfigD1,
   requireAuth,
+  resolveRoleDefinition,
+  saveRbacConfigD1,
   toPublicUser,
   validatePassword,
 } from '../../_shared/auth';
@@ -21,7 +23,8 @@ export const onRequestGet = async (context: CfPagesContext<AuthEnv>) => {
   }
 
   try {
-    const users = await listUsersD1(context.env.DB);
+    const rbacConfig = await readRbacConfigD1(context.env.DB);
+    const users = await listUsersD1(context.env.DB, rbacConfig);
     return jsonResponse({ users });
   } catch (err) {
     return jsonResponse(
@@ -42,6 +45,7 @@ export const onRequestPost = async (context: CfPagesContext<AuthEnv>) => {
     email?: unknown;
     fullName?: unknown;
     role?: unknown;
+    roleId?: unknown;
     password?: unknown;
   } = {};
   try {
@@ -58,10 +62,7 @@ export const onRequestPost = async (context: CfPagesContext<AuthEnv>) => {
   if (!fullName) {
     return jsonResponse({ error: 'Full name is required.' }, 400);
   }
-  const role = normalizeRole(body.role);
-  if (!role) {
-    return jsonResponse({ error: 'Invalid role. Choose admin, manager, agent, or viewer.' }, 400);
-  }
+
   const password = validatePassword(body.password);
   if (!password) {
     return jsonResponse(
@@ -71,6 +72,18 @@ export const onRequestPost = async (context: CfPagesContext<AuthEnv>) => {
   }
 
   try {
+    const rbacConfig = await readRbacConfigD1(context.env.DB);
+    const requestedRoleKey =
+      typeof body.roleId === 'string' && body.roleId.trim()
+        ? body.roleId.trim()
+        : typeof body.role === 'string'
+          ? body.role.trim()
+          : '';
+    const resolvedRole = resolveRoleDefinition(requestedRoleKey, rbacConfig);
+    if (!resolvedRole) {
+      return jsonResponse({ error: 'Invalid role selected.' }, 400);
+    }
+
     const existing = await findUserByEmailD1(context.env.DB, email);
     if (existing) {
       return jsonResponse({ error: 'A user with this email address already exists.' }, 409);
@@ -79,30 +92,45 @@ export const onRequestPost = async (context: CfPagesContext<AuthEnv>) => {
     const id = generateUserId();
     const passwordHash = await hashPassword(password);
     const nowIso = new Date().toISOString();
+    const baseRole = resolvedRole.baseRole;
 
     await context.env.DB.prepare(
       `INSERT INTO users (
         id, email, full_name, role, password_hash, is_active, created_by, last_login_at, created_at, updated_at
       ) VALUES (?, ?, ?, ?, ?, 1, ?, NULL, ?, ?)`
     )
-      .bind(id, email, fullName, role, passwordHash, auth.user.email, nowIso, nowIso)
+      .bind(id, email, fullName, baseRole, passwordHash, auth.user.email, nowIso, nowIso)
       .run();
+
+    let activeConfig = rbacConfig;
+    if (!resolvedRole.isSystem) {
+      activeConfig = await saveRbacConfigD1(context.env.DB, {
+        ...rbacConfig,
+        userRoleOverrides: {
+          ...rbacConfig.userRoleOverrides,
+          [id]: resolvedRole.id,
+        },
+      });
+    }
 
     return jsonResponse(
       {
-        user: toPublicUser({
-          id,
-          email,
-          fullName,
-          role,
-          passwordHash,
-          isActive: true,
-          createdBy: auth.user.email,
-          lastLoginAt: null,
-          createdAt: nowIso,
-          updatedAt: nowIso,
-        }),
-        message: `Created ${role} account for ${fullName}.`,
+        user: toPublicUser(
+          {
+            id,
+            email,
+            fullName,
+            role: baseRole,
+            passwordHash,
+            isActive: true,
+            createdBy: auth.user.email,
+            lastLoginAt: null,
+            createdAt: nowIso,
+            updatedAt: nowIso,
+          },
+          activeConfig
+        ),
+        message: `Created ${resolvedRole.name} account for ${fullName}.`,
       },
       201
     );

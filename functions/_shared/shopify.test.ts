@@ -206,6 +206,12 @@ test('extractNextPageInfo parses valid Shopify rel=next cursors and rejects unsa
   assert.equal(extractNextPageInfo(valid), 'abc_123-XYZ.456=');
   assert.equal(
     extractNextPageInfo(
+      '<https://uratex-philippines.myshopify.com/admin/api/2025-01/orders.json?limit=250&page_info=ab%2Bcd%2Fef%3D%3D>; rel=next'
+    ),
+    'ab+cd/ef=='
+  );
+  assert.equal(
+    extractNextPageInfo(
       '<https://evil.example.com/orders.json?page_info=bad>; rel="next"'
     ),
     null

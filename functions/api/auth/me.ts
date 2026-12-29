@@ -1,4 +1,4 @@
-import { AuthEnv, requireAuth, ROLE_PERMISSIONS } from '../../_shared/auth';
+import { AuthEnv, requireAuth } from '../../_shared/auth';
 import { CfPagesContext, jsonResponse } from '../../_shared/shopify';
 
 export const onRequestGet = async (context: CfPagesContext<AuthEnv>) => {
@@ -7,6 +7,6 @@ export const onRequestGet = async (context: CfPagesContext<AuthEnv>) => {
 
   return jsonResponse({
     user: auth.user,
-    permissions: ROLE_PERMISSIONS[auth.user.role],
+    permissions: auth.user.permissions,
   });
 };
