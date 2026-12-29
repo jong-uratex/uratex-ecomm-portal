@@ -1,6 +1,3 @@
--- Uratex Ecomm Portal Auth & RBAC Schema
--- Apply via: npx wrangler d1 execute uratex-ecomm-db --file=./migrations/0003_auth_rbac.sql
-
 CREATE TABLE IF NOT EXISTS users (
   id TEXT PRIMARY KEY,
   email TEXT NOT NULL UNIQUE,
@@ -26,8 +23,6 @@ CREATE TABLE IF NOT EXISTS auth_sessions (
 CREATE INDEX IF NOT EXISTS idx_auth_sessions_user ON auth_sessions(user_id);
 CREATE INDEX IF NOT EXISTS idx_auth_sessions_expires ON auth_sessions(expires_at);
 
--- Seed initial portal administrator (salted PBKDF2-SHA256 hash; never plaintext).
--- Override via ADMIN_PASSWORD Cloudflare Pages Secret or change password in-app.
 INSERT OR IGNORE INTO users (
   id, email, full_name, role, password_hash, is_active, created_by, last_login_at, created_at, updated_at
 ) VALUES (

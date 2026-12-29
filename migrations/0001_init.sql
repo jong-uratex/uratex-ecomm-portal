@@ -1,6 +1,3 @@
--- Uratex Ecomm Portal Cloudflare D1 (SQLite) Schema
--- Apply via: npx wrangler d1 execute uratex-ecomm-db --file=./migrations/0001_init.sql
-
 CREATE TABLE IF NOT EXISTS workspace_snapshots (
   id TEXT PRIMARY KEY,
   state_json TEXT NOT NULL,

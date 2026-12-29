@@ -1,6 +1,3 @@
--- Add server-side Shopify app credentials and generated access token storage
--- Apply via: npx wrangler d1 execute uratex-ecomm-db --file=./migrations/0002_shopify_credentials.sql
-
 CREATE TABLE IF NOT EXISTS shopify_credentials (
   id TEXT PRIMARY KEY,
   store_url TEXT NOT NULL,
