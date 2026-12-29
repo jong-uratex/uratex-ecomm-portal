@@ -75,6 +75,30 @@ export const SAFE_API_VERSION_REGEX = /^\d{4}-\d{2}$/;
 export const SAFE_ORDER_ID_REGEX = /^[a-zA-Z0-9_-]{1,64}$/;
 export const SAFE_SKU_REGEX = /^[a-zA-Z0-9._-]{1,64}$/;
 export const SAFE_HOST_REGEX = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.myshopify\.com$/;
+export const SAFE_PAGE_INFO_REGEX = /^[a-zA-Z0-9._=-]{1,512}$/;
+
+export function extractNextPageInfo(linkHeader: string | null | undefined): string | null {
+  if (!linkHeader) return null;
+  const parts = linkHeader.split(',');
+  for (const part of parts) {
+    if (!/;\s*rel="next"/i.test(part)) continue;
+    const match = part.match(/<([^>]+)>/);
+    if (!match?.[1]) continue;
+    try {
+      const parsed = new URL(match[1].trim());
+      if (parsed.protocol !== 'https:' || !parsed.hostname.endsWith(ALLOWED_DOMAIN_SUFFIX)) {
+        continue;
+      }
+      const pageInfo = (parsed.searchParams.get('page_info') || '').trim();
+      if (pageInfo && SAFE_PAGE_INFO_REGEX.test(pageInfo)) {
+        return pageInfo;
+      }
+    } catch {
+      continue;
+    }
+  }
+  return null;
+}
 
 export const CREDENTIALS_ROW_ID = 'primary';
 
@@ -439,10 +463,10 @@ export async function shopifyRequest(
   config: ShopifyConfig,
   resourcePath: string,
   options: RequestInit = {}
-): Promise<{ ok: boolean; status: number; data: unknown; error?: string }> {
+): Promise<{ ok: boolean; status: number; data: unknown; error?: string; nextPageInfo?: string | null }> {
   const url = buildShopifyUrl(config, resourcePath);
   const controller = new AbortController();
-  const timeoutId = setTimeout(() => controller.abort(), 12000);
+  const timeoutId = setTimeout(() => controller.abort(), 15000);
 
   try {
     const headers = new Headers(options.headers);
@@ -454,6 +478,8 @@ export async function shopifyRequest(
       signal: controller.signal,
       headers,
     });
+
+    const nextPageInfo = extractNextPageInfo(response.headers.get('Link'));
 
     const text = await response.text();
     let parsed: unknown = null;
@@ -478,16 +504,17 @@ export async function shopifyRequest(
         ok: false,
         status: response.status,
         data: parsed,
+        nextPageInfo: null,
         error: cleanDetail
           ? `Shopify API returned HTTP ${response.status}: ${cleanDetail}`
           : `Shopify API returned HTTP ${response.status}`,
       };
     }
 
-    return { ok: true, status: response.status, data: parsed };
+    return { ok: true, status: response.status, data: parsed, nextPageInfo };
   } catch (err) {
     const message = err instanceof Error ? err.message : 'Network request to Shopify failed';
-    return { ok: false, status: 502, data: null, error: message };
+    return { ok: false, status: 502, data: null, nextPageInfo: null, error: message };
   } finally {
     clearTimeout(timeoutId);
   }
@@ -609,7 +636,7 @@ export function normalizeShopifyOrder(raw: Record<string, unknown>) {
     notes: raw.note
       ? [
           {
-            id: `sn-${Date.now()}`,
+            id: `sn-${String(raw.id || '0')}`,
             author: 'Shopify Order Note',
             body: String(raw.note),
             createdAt: String(raw.updated_at || raw.created_at || new Date().toISOString()),
@@ -625,7 +652,7 @@ export function normalizeShopifyOrder(raw: Record<string, unknown>) {
         : [],
     trackingHistory: [
       {
-        id: `t-sync-${Date.now()}`,
+        id: `t-sync-${String(raw.id || '0')}`,
         stage: status === 'Delivered' ? 'Delivered' : status === 'Shipped' ? 'In Transit' : 'Synced from Shopify',
         location: city,
         timestamp: String(raw.updated_at || raw.created_at || new Date().toISOString()),
@@ -634,6 +661,60 @@ export function normalizeShopifyOrder(raw: Record<string, unknown>) {
     ],
     source: 'shopify' as const,
   };
+}
+
+export function normalizeShopifyProductVariants(raw: Record<string, unknown>) {
+  const variants = Array.isArray(raw.variants) ? raw.variants : [];
+  const title = String(raw.title || 'Uratex Product').trim();
+  const productType = String(raw.product_type || '').trim();
+  const hint = `${productType} ${title}`.toLowerCase();
+
+  let category:
+    | 'Orthocare'
+    | 'Foam Mattresses'
+    | 'Specialty Mattresses'
+    | 'Pillows & Accessories'
+    | 'Bed Frames' = 'Foam Mattresses';
+  if (/ortho|spine|chiro|orthocare/.test(hint)) {
+    category = 'Orthocare';
+  } else if (/pillow|topper|protector|sheet|cushion|bolster|accessor/.test(hint)) {
+    category = 'Pillows & Accessories';
+  } else if (/bed\s*frame|frame|base|headboard|box\s*spring|divan/.test(hint)) {
+    category = 'Bed Frames';
+  } else if (/senso|visco|memory|latex|spring|pocket|trifold|sofa\s*bed|specialty|premium/.test(hint)) {
+    category = 'Specialty Mattresses';
+  }
+
+  const imageObj = raw.image as { src?: unknown } | undefined;
+  const imagesArr = Array.isArray(raw.images) ? raw.images : [];
+  const firstImgSrc = String(
+    imageObj?.src || (imagesArr[0] as { src?: unknown } | undefined)?.src || ''
+  );
+  const imageUrl = validateSafeHttpsUrl(firstImgSrc) || undefined;
+
+  return variants.map((vRaw) => {
+    const v = (vRaw && typeof vRaw === 'object' ? vRaw : {}) as Record<string, unknown>;
+    const variantTitle = String(v.title || '').trim();
+    const rawSku = String(v.sku || '').trim();
+    const sku = rawSku || `SHP-${String(v.id || raw.id || 'ITEM')}`;
+    const qty = Number(v.inventory_quantity);
+    const onHand = Number.isFinite(qty) ? Math.max(0, Math.round(qty)) : 0;
+    const price = Number(v.price);
+
+    return {
+      sku,
+      name: title,
+      category,
+      sizeVariant: variantTitle && variantTitle !== 'Default Title' ? variantTitle : 'Standard',
+      warehouse: 'Valenzuela Main Hub' as const,
+      onHand,
+      reserved: 0,
+      reorderPoint: 10,
+      unitPricePhp: Number.isFinite(price) && price >= 0 ? price : 0,
+      imageUrl,
+      lastRestocked: String(v.updated_at || raw.updated_at || new Date().toISOString()),
+    };
+  });
 }
 
 export function jsonResponse(body: unknown, status = 200): Response {

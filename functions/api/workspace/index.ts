@@ -2,6 +2,10 @@ import { requireAuth } from '../../_shared/auth';
 import { CfPagesContext, jsonResponse } from '../../_shared/shopify';
 
 const WORKSPACE_ROW_ID = 'primary';
+const ORDER_CHUNK_PREFIX = 'orders_chunk_';
+const INLINE_ORDER_THRESHOLD = 100;
+const ORDERS_PER_CHUNK = 150;
+const MAX_CHUNKS = 60; // Up to 9,000 orders safely inside existing table
 
 export const onRequestGet = async (context: CfPagesContext) => {
   const auth = await requireAuth(context, 'workspace:read');
@@ -29,7 +33,32 @@ export const onRequestGet = async (context: CfPagesContext) => {
       });
     }
 
-    const parsed = JSON.parse(row.state_json);
+    const parsed = JSON.parse(row.state_json) as Record<string, unknown>;
+    const chunkCount =
+      typeof parsed._ordersChunkCount === 'number' ? parsed._ordersChunkCount : 0;
+
+    if (chunkCount > 0) {
+      const chunkRows = await context.env.DB.prepare(
+        "SELECT id, state_json FROM workspace_snapshots WHERE id LIKE 'orders_chunk_%'"
+      ).all<{ id: string; state_json: string }>();
+
+      const ordered = (chunkRows.results || [])
+        .map((r) => ({
+          idx: Number(String(r.id || '').replace(ORDER_CHUNK_PREFIX, '')),
+          json: r.state_json,
+        }))
+        .filter((r) => Number.isFinite(r.idx) && r.idx >= 0)
+        .sort((a, b) => a.idx - b.idx);
+
+      const mergedOrders: unknown[] = [];
+      for (const chunk of ordered) {
+        const list = JSON.parse(chunk.json) as unknown;
+        if (Array.isArray(list)) mergedOrders.push(...list);
+      }
+      parsed.orders = mergedOrders;
+      delete parsed._ordersChunkCount;
+    }
+
     const webhookRows = await context.env.DB.prepare(
       'SELECT id, topic, shopify_domain, order_ref, received_at FROM webhook_events ORDER BY received_at DESC LIMIT 20'
     ).all();
@@ -68,12 +97,44 @@ export const onRequestPut = async (context: CfPagesContext) => {
       return jsonResponse({ error: 'Invalid workspace payload.' }, 400);
     }
 
-    const serialized = JSON.stringify(body.state);
+    const state = { ...(body.state as Record<string, unknown>) };
+    const orders = Array.isArray(state.orders) ? state.orders : [];
+    const nowIso = new Date().toISOString();
+
+    let chunkCount = 0;
+    if (orders.length > INLINE_ORDER_THRESHOLD) {
+      const cappedOrders = orders.slice(0, MAX_CHUNKS * ORDERS_PER_CHUNK);
+      const chunks: unknown[][] = [];
+      for (let i = 0; i < cappedOrders.length; i += ORDERS_PER_CHUNK) {
+        chunks.push(cappedOrders.slice(i, i + ORDERS_PER_CHUNK));
+      }
+      chunkCount = chunks.length;
+
+      for (let i = 0; i < chunks.length; i += 1) {
+        const chunkSerialized = JSON.stringify(chunks[i]);
+        if (chunkSerialized.length > 900_000) {
+          return jsonResponse({ error: `Order chunk ${i} exceeds maximum safe D1 row size.` }, 413);
+        }
+        await context.env.DB.prepare(
+          `INSERT INTO workspace_snapshots (id, state_json, updated_at)
+           VALUES (?, ?, ?)
+           ON CONFLICT(id) DO UPDATE SET state_json = excluded.state_json, updated_at = excluded.updated_at`
+        )
+          .bind(`${ORDER_CHUNK_PREFIX}${i}`, chunkSerialized, nowIso)
+          .run();
+      }
+
+      state.orders = [];
+      state._ordersChunkCount = chunkCount;
+    } else {
+      delete state._ordersChunkCount;
+    }
+
+    const serialized = JSON.stringify(state);
     if (serialized.length > 900_000) {
       return jsonResponse({ error: 'Workspace snapshot exceeds maximum safe size.' }, 413);
     }
 
-    const nowIso = new Date().toISOString();
     await context.env.DB.prepare(
       `INSERT INTO workspace_snapshots (id, state_json, updated_at)
        VALUES (?, ?, ?)
@@ -82,9 +143,24 @@ export const onRequestPut = async (context: CfPagesContext) => {
       .bind(WORKSPACE_ROW_ID, serialized, nowIso)
       .run();
 
+    // Clean up any stale trailing order chunks
+    const existingChunks = await context.env.DB.prepare(
+      "SELECT id FROM workspace_snapshots WHERE id LIKE 'orders_chunk_%'"
+    ).all<{ id: string }>();
+
+    for (const row of existingChunks.results || []) {
+      const idx = Number(String(row.id || '').replace(ORDER_CHUNK_PREFIX, ''));
+      if (!Number.isFinite(idx) || idx >= chunkCount) {
+        await context.env.DB.prepare('DELETE FROM workspace_snapshots WHERE id = ?')
+          .bind(row.id)
+          .run();
+      }
+    }
+
     return jsonResponse({
       d1Bound: true,
       saved: true,
+      ordersChunkCount: chunkCount,
       updatedAt: nowIso,
     });
   } catch (err) {

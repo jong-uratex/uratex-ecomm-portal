@@ -1,4 +1,5 @@
 import {
+  InventoryItem,
   Order,
   PortalState,
   ShopifyCredentialsStatus,
@@ -108,34 +109,45 @@ export async function saveWorkspaceD1(state: PortalState): Promise<{
   }
 }
 
-export async function triggerShopifySync(): Promise<{
+export interface ShopifySyncPageResponse {
   live: boolean;
   message: string;
   syncedAt?: string;
   ordersCount?: number;
   productsCount?: number;
+  skusCount?: number;
   orders?: Partial<Order>[];
-}> {
+  inventory?: InventoryItem[];
+  nextPageInfo?: string | null;
+  hasMore?: boolean;
+  ordersNextPageInfo?: string | null;
+  ordersHasMore?: boolean;
+  productsNextPageInfo?: string | null;
+  productsHasMore?: boolean;
+}
+
+export async function triggerShopifySync(options?: {
+  resource?: 'orders' | 'products' | 'both';
+  pageInfo?: string | null;
+  limit?: number;
+}): Promise<ShopifySyncPageResponse> {
   const res = await authFetch('/api/shopify/sync', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      resource: options?.resource || 'both',
+      pageInfo: options?.pageInfo || undefined,
+      limit: options?.limit || 250,
+    }),
   });
-  const data = await readJsonSafe<{
-    live?: boolean;
-    message?: string;
-    error?: string;
-    syncedAt?: string;
-    ordersCount?: number;
-    productsCount?: number;
-    orders?: Partial<Order>[];
-  }>(res);
+  const data = await readJsonSafe<ShopifySyncPageResponse & { error?: string }>(res);
 
   if (!data) {
     return {
       live: false,
       syncedAt: new Date().toISOString(),
       message:
-        'Static hosting mode active. Deploy with Cloudflare Pages Functions and set SHOPIFY_ADMIN_ACCESS_TOKEN for live sync.',
+        'Static hosting mode active. Deploy with Cloudflare Pages Functions for live sync.',
     };
   }
 
@@ -148,7 +160,122 @@ export async function triggerShopifySync(): Promise<{
     syncedAt: data.syncedAt,
     ordersCount: data.ordersCount,
     productsCount: data.productsCount,
+    skusCount: data.skusCount,
     orders: data.orders,
+    inventory: Array.isArray(data.inventory) ? data.inventory : [],
+    nextPageInfo: data.nextPageInfo || null,
+    hasMore: Boolean(data.hasMore),
+    ordersNextPageInfo: data.ordersNextPageInfo || null,
+    ordersHasMore: Boolean(data.ordersHasMore),
+    productsNextPageInfo: data.productsNextPageInfo || null,
+    productsHasMore: Boolean(data.productsHasMore),
+  };
+}
+
+export async function syncAllShopifyData(
+  onProgress?: (label: string) => void
+): Promise<{
+  live: boolean;
+  syncedAt: string;
+  orders: Partial<Order>[];
+  inventory: InventoryItem[];
+  productsCount: number;
+  message: string;
+}> {
+  const MAX_ORDER_PAGES = 36; // Up to 9,000 orders (matches D1 chunk cap)
+  const MAX_PRODUCT_PAGES = 20; // Up to 5,000 products
+
+  onProgress?.('Syncing orders...');
+  const allOrders: Partial<Order>[] = [];
+  let orderCursor: string | null = null;
+  let orderPage = 0;
+  let syncedAt = new Date().toISOString();
+  let ordersTruncated = false;
+
+  while (orderPage < MAX_ORDER_PAGES) {
+    const page = await triggerShopifySync({
+      resource: 'orders',
+      pageInfo: orderCursor,
+      limit: 250,
+    });
+    if (!page.live) {
+      return {
+        live: false,
+        syncedAt: page.syncedAt || syncedAt,
+        orders: [],
+        inventory: [],
+        productsCount: 0,
+        message: page.message,
+      };
+    }
+    if (page.syncedAt) syncedAt = page.syncedAt;
+    if (Array.isArray(page.orders)) {
+      allOrders.push(...page.orders);
+    }
+    orderPage += 1;
+    onProgress?.(`Syncing orders (${allOrders.length})...`);
+
+    if (!page.hasMore || !page.nextPageInfo || page.nextPageInfo === orderCursor) {
+      break;
+    }
+    orderCursor = page.nextPageInfo;
+    if (orderPage === MAX_ORDER_PAGES) {
+      ordersTruncated = true;
+    }
+  }
+
+  onProgress?.('Syncing products...');
+  const allInventory: InventoryItem[] = [];
+  let productsCount = 0;
+  let productCursor: string | null = null;
+  let productPage = 0;
+  let productsWarning = '';
+  let productsTruncated = false;
+
+  while (productPage < MAX_PRODUCT_PAGES) {
+    try {
+      const page = await triggerShopifySync({
+        resource: 'products',
+        pageInfo: productCursor,
+        limit: 250,
+      });
+      if (!page.live) break;
+      if (Array.isArray(page.inventory)) {
+        allInventory.push(...page.inventory);
+      }
+      productsCount += Number(page.productsCount || 0);
+      productPage += 1;
+      onProgress?.(`Syncing SKUs (${allInventory.length})...`);
+
+      if (!page.hasMore || !page.nextPageInfo || page.nextPageInfo === productCursor) {
+        break;
+      }
+      productCursor = page.nextPageInfo;
+      if (productPage === MAX_PRODUCT_PAGES) {
+        productsTruncated = true;
+      }
+    } catch (err) {
+      productsWarning = err instanceof Error ? err.message : 'Unable to sync products.';
+      break;
+    }
+  }
+
+  const orderNote = ordersTruncated ? `${allOrders.length} orders (cap reached)` : `${allOrders.length} orders`;
+  const skuNote = productsTruncated
+    ? `${productsCount} products / ${allInventory.length} SKUs (cap reached)`
+    : `${productsCount} products (${allInventory.length} SKUs)`;
+
+  const message = productsWarning
+    ? `Synced ALL ${orderNote} from Shopify (products skipped: ${productsWarning}).`
+    : `Synced ALL ${orderNote} and ${skuNote} from Shopify.`;
+
+  return {
+    live: true,
+    syncedAt,
+    orders: allOrders,
+    inventory: allInventory,
+    productsCount,
+    message,
   };
 }
 

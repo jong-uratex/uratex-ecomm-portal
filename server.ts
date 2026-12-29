@@ -7,10 +7,12 @@ import {
   buildPublicCredentialsStatus,
   getShopifyConfig,
   normalizeShopifyOrder,
+  normalizeShopifyProductVariants,
   normalizeStoreDomain,
   requestShopifyClientCredentialsToken,
   SAFE_API_VERSION_REGEX,
   SAFE_ORDER_ID_REGEX,
+  SAFE_PAGE_INFO_REGEX,
   SAFE_SKU_REGEX,
   sanitizeCancelBody,
   sanitizeFulfillmentBody,
@@ -948,15 +950,96 @@ function createApp() {
         syncedAt: new Date().toISOString(),
         ordersCount: 0,
         productsCount: 0,
+        skusCount: 0,
+        orders: [],
+        inventory: [],
+        hasMore: false,
+        nextPageInfo: null,
         message:
           'No Shopify Admin API access token is stored yet. Generate one in Settings after installing the app on your store.',
       });
       return;
     }
 
+    const body = (req.body && typeof req.body === 'object' ? req.body : {}) as {
+      resource?: unknown;
+      pageInfo?: unknown;
+      limit?: unknown;
+    };
+    const resource =
+      body.resource === 'orders' || body.resource === 'products' ? body.resource : 'both';
+    const rawLimit = Number(body.limit);
+    const limit = Number.isFinite(rawLimit) ? Math.min(250, Math.max(1, Math.round(rawLimit))) : 250;
+    const pageInfo = typeof body.pageInfo === 'string' ? body.pageInfo.trim() : '';
+
+    if (pageInfo && !SAFE_PAGE_INFO_REGEX.test(pageInfo)) {
+      res.status(400).json({ error: 'Invalid Shopify pagination cursor.' });
+      return;
+    }
+
+    const syncedAt = new Date().toISOString();
+
+    if (resource === 'orders') {
+      const path = pageInfo
+        ? `/orders.json?limit=${limit}&page_info=${encodeURIComponent(pageInfo)}`
+        : `/orders.json?status=any&limit=${limit}`;
+      const ordersRes = await shopifyRequest(config, path);
+      if (!ordersRes.ok) {
+        res
+          .status(ordersRes.status >= 400 && ordersRes.status < 500 ? ordersRes.status : 502)
+          .json({ live: false, error: ordersRes.error || 'Shopify orders sync failed.' });
+        return;
+      }
+      const rawOrders = (ordersRes.data as { orders?: Record<string, unknown>[] })?.orders || [];
+      const orders = rawOrders.map((o) => normalizeShopifyOrder(o));
+      const nextPageInfo = ordersRes.nextPageInfo || null;
+      res.json({
+        live: true,
+        resource: 'orders',
+        storeDomain: config.storeDomain,
+        syncedAt,
+        ordersCount: orders.length,
+        orders,
+        nextPageInfo,
+        hasMore: Boolean(nextPageInfo),
+        message: `Fetched ${orders.length} orders from ${config.storeDomain}.`,
+      });
+      return;
+    }
+
+    if (resource === 'products') {
+      const path = pageInfo
+        ? `/products.json?limit=${limit}&page_info=${encodeURIComponent(pageInfo)}`
+        : `/products.json?limit=${limit}`;
+      const productsRes = await shopifyRequest(config, path);
+      if (!productsRes.ok) {
+        res
+          .status(productsRes.status >= 400 && productsRes.status < 500 ? productsRes.status : 502)
+          .json({ live: false, error: productsRes.error || 'Shopify products sync failed.' });
+        return;
+      }
+      const rawProducts =
+        (productsRes.data as { products?: Record<string, unknown>[] })?.products || [];
+      const inventory = rawProducts.flatMap((p) => normalizeShopifyProductVariants(p));
+      const nextPageInfo = productsRes.nextPageInfo || null;
+      res.json({
+        live: true,
+        resource: 'products',
+        storeDomain: config.storeDomain,
+        syncedAt,
+        productsCount: rawProducts.length,
+        skusCount: inventory.length,
+        inventory,
+        nextPageInfo,
+        hasMore: Boolean(nextPageInfo),
+        message: `Fetched ${rawProducts.length} products (${inventory.length} SKUs) from ${config.storeDomain}.`,
+      });
+      return;
+    }
+
     const [ordersRes, productsRes] = await Promise.all([
-      shopifyRequest(config, '/orders.json?status=any&limit=50'),
-      shopifyRequest(config, '/products.json?limit=50'),
+      shopifyRequest(config, `/orders.json?status=any&limit=${limit}`),
+      shopifyRequest(config, `/products.json?limit=${limit}`),
     ]);
 
     if (!ordersRes.ok) {
@@ -973,18 +1056,27 @@ function createApp() {
     const rawProducts = productsRes.ok
       ? (productsRes.data as { products?: Record<string, unknown>[] })?.products || []
       : [];
+    const orders = rawOrders.map((o) => normalizeShopifyOrder(o));
+    const inventory = rawProducts.flatMap((p) => normalizeShopifyProductVariants(p));
 
     const message = productsRes.ok
-      ? `Synced ${rawOrders.length} orders and ${rawProducts.length} products from ${config.storeDomain}.`
-      : `Synced ${rawOrders.length} orders from ${config.storeDomain} (products skipped: ${productsRes.error || 'missing read_products scope'}).`;
+      ? `Synced ${orders.length} orders and ${rawProducts.length} products (${inventory.length} SKUs) from ${config.storeDomain}.`
+      : `Synced ${orders.length} orders from ${config.storeDomain} (products skipped: ${productsRes.error || 'missing read_products scope'}).`;
 
     res.json({
       live: true,
+      resource: 'both',
       storeDomain: config.storeDomain,
-      syncedAt: new Date().toISOString(),
-      ordersCount: rawOrders.length,
+      syncedAt,
+      ordersCount: orders.length,
       productsCount: rawProducts.length,
-      orders: rawOrders.map((o) => normalizeShopifyOrder(o)),
+      skusCount: inventory.length,
+      orders,
+      inventory,
+      ordersNextPageInfo: ordersRes.nextPageInfo || null,
+      ordersHasMore: Boolean(ordersRes.nextPageInfo),
+      productsNextPageInfo: productsRes.ok ? productsRes.nextPageInfo || null : null,
+      productsHasMore: productsRes.ok ? Boolean(productsRes.nextPageInfo) : false,
       message,
     });
   });

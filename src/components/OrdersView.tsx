@@ -89,10 +89,19 @@ export function OrdersView({
   const [showCreateModal, setShowCreateModal] = useState(false);
   const [selectedIds, setSelectedIds] = useState<string[]>([]);
   const [bulkCourier, setBulkCourier] = useState<string>(COURIERS[0]);
+  const [page, setPage] = useState(1);
+  const PAGE_SIZE = 50;
 
   const filtered = useMemo(
     () => filterOrders(orders, query, statusFilter, regionFilter),
     [orders, query, statusFilter, regionFilter]
+  );
+
+  const totalPages = Math.max(1, Math.ceil(filtered.length / PAGE_SIZE));
+  const safePage = Math.min(page, totalPages);
+  const visibleOrders = useMemo(
+    () => filtered.slice((safePage - 1) * PAGE_SIZE, safePage * PAGE_SIZE),
+    [filtered, safePage]
   );
 
   const selectedOrder = useMemo(
@@ -101,13 +110,14 @@ export function OrdersView({
   );
 
   const allVisibleSelected =
-    filtered.length > 0 && filtered.every((o) => selectedIds.includes(o.id));
+    visibleOrders.length > 0 && visibleOrders.every((o) => selectedIds.includes(o.id));
 
   const toggleSelectAll = () => {
     if (allVisibleSelected) {
-      setSelectedIds([]);
+      const visibleSet = new Set(visibleOrders.map((o) => o.id));
+      setSelectedIds((prev) => prev.filter((id) => !visibleSet.has(id)));
     } else {
-      setSelectedIds(filtered.map((o) => o.id));
+      setSelectedIds((prev) => Array.from(new Set([...prev, ...visibleOrders.map((o) => o.id)])));
     }
   };
 
@@ -336,7 +346,7 @@ export function OrdersView({
                   </td>
                 </tr>
               ) : (
-                filtered.map((order) => {
+                visibleOrders.map((order) => {
                   const checked = selectedIds.includes(order.id);
                   const refunded = Number(order.refundedPhp || 0);
                   return (
@@ -410,6 +420,35 @@ export function OrdersView({
             </tbody>
           </table>
         </div>
+        {filtered.length > PAGE_SIZE && (
+          <div className="px-4 py-3 border-t border-slate-200 bg-slate-50 flex flex-wrap items-center justify-between gap-3 text-xs text-slate-600">
+            <span className="tabular-nums">
+              Showing {(safePage - 1) * PAGE_SIZE + 1}–{Math.min(safePage * PAGE_SIZE, filtered.length)} of{' '}
+              {filtered.length.toLocaleString('en-PH')} orders
+            </span>
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                disabled={safePage <= 1}
+                onClick={() => setPage((p) => Math.max(1, p - 1))}
+                className="px-3 py-1.5 font-medium bg-white border border-slate-200 rounded-md hover:bg-slate-100 disabled:opacity-50"
+              >
+                Previous
+              </button>
+              <span className="tabular-nums font-medium text-slate-800">
+                Page {safePage} of {totalPages}
+              </span>
+              <button
+                type="button"
+                disabled={safePage >= totalPages}
+                onClick={() => setPage((p) => Math.min(totalPages, p + 1))}
+                className="px-3 py-1.5 font-medium bg-white border border-slate-200 rounded-md hover:bg-slate-100 disabled:opacity-50"
+              >
+                Next
+              </button>
+            </div>
+          </div>
+        )}
       </div>
 
       {/* Order Detail & Modification Drawer */}

@@ -5,8 +5,10 @@ import {
   buildShopifyUrl,
   decryptSecretValue,
   encryptSecretValue,
+  extractNextPageInfo,
   getShopifyConfig,
   normalizeShopifyOrder,
+  normalizeShopifyProductVariants,
   normalizeStoreDomain,
   SAFE_ORDER_ID_REGEX,
   SAFE_SKU_REGEX,
@@ -196,4 +198,45 @@ test('buildPublicCredentialsStatus masks secret and access token fields', () => 
   assert.equal(status.tokenPrefix, 'shpca_');
   assert.equal(status.tokenLast4, '3456');
   assert.equal(status.encryptionEnabled, true);
+});
+
+test('extractNextPageInfo parses valid Shopify rel=next cursors and rejects unsafe links', () => {
+  const valid =
+    '<https://uratex-philippines.myshopify.com/admin/api/2025-01/orders.json?limit=250&page_info=eyJsYXN0X2lkIjoxfQ>; rel="previous", <https://uratex-philippines.myshopify.com/admin/api/2025-01/orders.json?limit=250&page_info=abc_123-XYZ.456=>; rel="next"';
+  assert.equal(extractNextPageInfo(valid), 'abc_123-XYZ.456=');
+  assert.equal(
+    extractNextPageInfo(
+      '<https://evil.example.com/orders.json?page_info=bad>; rel="next"'
+    ),
+    null
+  );
+  assert.equal(
+    extractNextPageInfo(
+      '<https://uratex-philippines.myshopify.com/orders.json?page_info=prevonly>; rel="previous"'
+    ),
+    null
+  );
+  assert.equal(extractNextPageInfo(null), null);
+});
+
+test('normalizeShopifyProductVariants maps product variants into Uratex inventory items', () => {
+  const items = normalizeShopifyProductVariants({
+    id: 777,
+    title: 'Uratex Orthocare Balance',
+    product_type: 'Orthopedic Mattress',
+    image: { src: 'https://cdn.shopify.com/s/files/mattress.jpg' },
+    variants: [
+      { id: 101, sku: 'URX-OCB-Q60', title: 'Queen 60x75', price: '28990.00', inventory_quantity: 14 },
+      { id: 102, sku: '', title: 'Default Title', price: '19990.00', inventory_quantity: -3 },
+    ],
+  });
+  assert.equal(items.length, 2);
+  assert.equal(items[0].sku, 'URX-OCB-Q60');
+  assert.equal(items[0].category, 'Orthocare');
+  assert.equal(items[0].onHand, 14);
+  assert.equal(items[0].unitPricePhp, 28990);
+  assert.equal(items[0].imageUrl, 'https://cdn.shopify.com/s/files/mattress.jpg');
+  assert.equal(items[1].sku, 'SHP-102');
+  assert.equal(items[1].sizeVariant, 'Standard');
+  assert.equal(items[1].onHand, 0);
 });

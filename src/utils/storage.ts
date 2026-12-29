@@ -170,7 +170,13 @@ export function loadPortalState(): PortalState {
 
 export function savePortalState(state: PortalState): void {
   try {
-    window.localStorage.setItem(STORAGE_KEY, JSON.stringify(state));
+    const serialized = JSON.stringify(state);
+    if (serialized.length <= 3_000_000) {
+      window.localStorage.setItem(STORAGE_KEY, serialized);
+      return;
+    }
+    const slim: PortalState = { ...state, orders: state.orders.slice(0, 250) };
+    window.localStorage.setItem(STORAGE_KEY, JSON.stringify(slim));
   } catch {
     // Ignore storage quota errors in constrained environments
   }

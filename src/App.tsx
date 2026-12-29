@@ -54,7 +54,7 @@ import {
   refundShopifyOrder,
   saveShopifyCredentials,
   saveWorkspaceD1,
-  triggerShopifySync,
+  syncAllShopifyData,
 } from './utils/shopifyApi';
 import {
   addSampleData,
@@ -80,6 +80,7 @@ export default function App() {
   const [d1Bound, setD1Bound] = useState(false);
   const [webhookEvents, setWebhookEvents] = useState<WebhookEventSummary[]>([]);
   const [isSyncing, setIsSyncing] = useState(false);
+  const [syncProgressLabel, setSyncProgressLabel] = useState<string>('Syncing...');
   const [toastMessage, setToastMessage] = useState<string | null>(null);
   const d1HydratedRef = useRef(false);
 
@@ -231,19 +232,60 @@ export default function App() {
 
   const handleSyncShopify = useCallback(async () => {
     setIsSyncing(true);
+    setSyncProgressLabel('Syncing...');
     try {
-      const result = await triggerShopifySync();
+      const result = await syncAllShopifyData((label) => {
+        setSyncProgressLabel(label);
+      });
       const nowIso = result.syncedAt || new Date().toISOString();
       setPortalState((prev) => {
-        if (result.live && Array.isArray(result.orders) && result.orders.length > 0) {
-          const incomingIds = new Set(result.orders.map((o) => o.id));
-          const merged = [
-            ...(result.orders as Order[]),
-            ...prev.orders.filter((existing) => !incomingIds.has(existing.id)),
-          ];
-          return { ...prev, orders: merged, lastSyncedAt: nowIso };
+        if (!result.live) {
+          return { ...prev, lastSyncedAt: nowIso };
         }
-        return { ...prev, lastSyncedAt: nowIso };
+        const incomingOrders = result.orders as Order[];
+        const incomingOrderIds = new Set(incomingOrders.map((o) => o.id));
+        const mergedOrders =
+          incomingOrders.length > 0
+            ? [
+                ...incomingOrders,
+                ...prev.orders.filter((existing) => !incomingOrderIds.has(existing.id)),
+              ]
+            : prev.orders;
+
+        let mergedInventory = prev.inventory;
+        if (result.inventory.length > 0) {
+          const existingBySku = new Map(prev.inventory.map((item) => [item.sku, item]));
+          const seenSkus = new Set<string>();
+          const nextInventory = result.inventory.map((incoming) => {
+            seenSkus.add(incoming.sku);
+            const prevItem = existingBySku.get(incoming.sku);
+            if (!prevItem) return incoming;
+            return {
+              ...prevItem,
+              name: incoming.name,
+              sizeVariant: incoming.sizeVariant,
+              onHand: incoming.onHand,
+              unitPricePhp: incoming.unitPricePhp,
+              imageUrl: incoming.imageUrl || prevItem.imageUrl,
+              lastRestocked: incoming.lastRestocked,
+            };
+          });
+          // Deduplicate SKUs if Shopify returned duplicate variant SKUs
+          const deduped = new Map(nextInventory.map((item) => [item.sku, item]));
+          for (const existing of prev.inventory) {
+            if (!seenSkus.has(existing.sku)) {
+              deduped.set(existing.sku, existing);
+            }
+          }
+          mergedInventory = Array.from(deduped.values());
+        }
+
+        return {
+          ...prev,
+          orders: mergedOrders,
+          inventory: mergedInventory,
+          lastSyncedAt: nowIso,
+        };
       });
       notify(result.message);
       await refreshShopifyStatus();
@@ -251,6 +293,7 @@ export default function App() {
       notify(err instanceof Error ? err.message : 'Unable to reach Shopify sync endpoint.');
     } finally {
       setIsSyncing(false);
+      setSyncProgressLabel('Syncing...');
     }
   }, [notify, refreshShopifyStatus]);
 
@@ -1011,7 +1054,7 @@ export default function App() {
     activeView === 'inquiries'
       ? { label: 'View orders', onClick: () => handleNavigate('orders') }
       : canSync
-        ? { label: isSyncing ? 'Syncing...' : 'Sync Shopify', onClick: () => void handleSyncShopify() }
+        ? { label: isSyncing ? syncProgressLabel : 'Sync Shopify', onClick: () => void handleSyncShopify() }
         : { label: null, onClick: () => {} };
 
   return (

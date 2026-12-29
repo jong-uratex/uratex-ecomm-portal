@@ -500,29 +500,13 @@ export function buildDailyOrderSeries(
     }
   }
 
-  if (orders.length === 0) {
-    return keys.map((key) => ({
-      isoDate: key,
-      dateLabel: buckets.get(key)!.label,
-      orders: 0,
-      revenuePhp: 0,
-    }));
-  }
-
-  return keys.map((key, idx) => {
+  return keys.map((key) => {
     const entry = buckets.get(key)!;
-    const seedWeight = (key.charCodeAt(key.length - 1) + idx * 3) % 7;
-    const baselineOrders =
-      rangeDays === 7 ? 18 + seedWeight * 3 : rangeDays === 30 ? 34 + seedWeight * 4 : 128 + seedWeight * 11;
-    const avgOrderTicket = 24800;
-    const totalOrders = entry.orders + baselineOrders;
-    const totalRevenue = entry.revenuePhp + baselineOrders * avgOrderTicket;
-
     return {
       isoDate: key,
       dateLabel: entry.label,
-      orders: totalOrders,
-      revenuePhp: totalRevenue,
+      orders: entry.orders,
+      revenuePhp: entry.revenuePhp,
     };
   });
 }

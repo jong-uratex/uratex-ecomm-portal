@@ -169,7 +169,8 @@ test('calculateDashboardKpis returns consistent operational totals', () => {
 test('analytics helpers compute daily series, courier SLA, SKU forecast, and ticket breakdowns', () => {
   const series7 = buildDailyOrderSeries(INITIAL_ORDERS, 7);
   assert.equal(series7.length, 7);
-  assert.ok(series7.every((pt) => pt.orders > 0 && pt.revenuePhp > 0));
+  assert.ok(series7.every((pt) => pt.orders >= 0 && pt.revenuePhp >= 0));
+  assert.ok(series7.reduce((sum, pt) => sum + pt.orders, 0) > 0);
 
   const emptySeries7 = buildDailyOrderSeries([], 7);
   assert.equal(emptySeries7.length, 7);
