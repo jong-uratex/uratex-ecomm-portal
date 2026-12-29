@@ -6,10 +6,9 @@ pages_build_output_dir = "dist"
 SHOPIFY_STORE_DOMAIN = "uratex-philippines.myshopify.com"
 SHOPIFY_API_VERSION = "2025-01"
 
-# Create with: npx wrangler d1 create uratex-ecomm-db
-# Then replace database_id below and apply migrations/0001_init.sql:
-# npx wrangler d1 execute uratex-ecomm-db --file=./migrations/0001_init.sql
-[[d1_databases]]
-binding = "DB"
-database_name = "uratex-ecomm-db"
-database_id = "REPLACE_WITH_YOUR_D1_DATABASE_ID"
+# Bind D1 in Cloudflare Dashboard (Pages → Settings → Bindings → D1 database: DB → uratex-ecomm-db),
+# OR uncomment the block below and replace database_id with your real D1 UUID:
+# [[d1_databases]]
+# binding = "DB"
+# database_name = "uratex-ecomm-db"
+# database_id = "REPLACE_WITH_YOUR_D1_DATABASE_ID"
