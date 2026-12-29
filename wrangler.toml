@@ -11,4 +11,4 @@ SHOPIFY_API_VERSION = "2025-01"
 # [[d1_databases]]
 # binding = "DB"
 # database_name = "uratex-ecomm-db"
-# database_id = "REPLACE_WITH_YOUR_D1_DATABASE_ID"
+# database_id = "d2747e9c-d985-4e46-8f6e-9dd548403661"
