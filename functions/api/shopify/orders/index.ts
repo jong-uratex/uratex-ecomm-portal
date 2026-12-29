@@ -1,13 +1,16 @@
+import { requireAuth } from '../../../_shared/auth';
 import {
   CfPagesContext,
-  getShopifyConfig,
   jsonResponse,
   normalizeShopifyOrder,
+  resolveShopifyConfig,
   shopifyRequest,
 } from '../../../_shared/shopify';
 
 export const onRequestGet = async (context: CfPagesContext) => {
-  const config = getShopifyConfig(context.env);
+  const auth = await requireAuth(context, 'workspace:read');
+  if (!auth.ok) return auth.response;
+  const config = await resolveShopifyConfig(context.env);
   const url = new URL(context.request.url);
   const search = (url.searchParams.get('search') || '').trim().slice(0, 100);
   const statusParam = (url.searchParams.get('status') || 'any').trim().toLowerCase();

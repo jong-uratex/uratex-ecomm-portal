@@ -1,4 +1,15 @@
-import { CannedReply, InquiryTicket, InventoryItem, Order, PortalState, StockAdjustmentLog } from '../types/portal';
+import {
+  CannedReply,
+  CustomerNote,
+  InquiryTicket,
+  InventoryAuditSession,
+  InventoryItem,
+  Order,
+  PortalState,
+  RmaClaim,
+  StockAdjustmentLog,
+  StockTransfer,
+} from '../types/portal';
 
 export const STORE_DOMAIN = 'uratex-philippines.myshopify.com';
 
@@ -266,6 +277,7 @@ export const INITIAL_ORDERS: Order[] = [
     region: 'Visayas',
     courier: 'Transportify',
     trackingNumber: 'TRN-CEB-77120',
+    trackingUrl: 'https://track.transportify.com.ph/TRN-CEB-77120',
     eta: 'Dec 29, 2026 · 1:00 PM–5:00 PM',
     items: [
       { sku: 'URX-OCM-D54', name: 'Orthocare Biorytmic Mattress', variant: 'Double 54×75×9"', quantity: 1, unitPricePhp: 31500 },
@@ -289,6 +301,7 @@ export const INITIAL_ORDERS: Order[] = [
     customerEmail: 'angela.reyes@workmail.ph',
     customerPhone: '+63 917 654 2910',
     createdAt: '2026-12-26T15:10:00Z',
+    deliveredAt: '2026-12-27T06:42:00Z',
     totalPhp: 14290,
     paymentMethod: 'Maya',
     paymentStatus: 'paid',
@@ -408,6 +421,18 @@ export const INITIAL_ORDERS: Order[] = [
     customerPhone: '+63 916 553 7789',
     createdAt: '2026-12-23T09:15:00Z',
     totalPhp: 12490,
+    refundedPhp: 12490,
+    refunds: [
+      {
+        id: 'rf-seed-1',
+        amountPhp: 12490,
+        reason: 'Customer changed size preference to Queen.',
+        restock: true,
+        actor: 'Jenor Ricafort',
+        source: 'shopify',
+        createdAt: '2026-12-23T14:20:00Z',
+      },
+    ],
     paymentMethod: 'Credit Card (Visa)',
     paymentStatus: 'refunded',
     status: 'Cancelled',
@@ -850,6 +875,168 @@ export const INITIAL_CANNED_REPLIES: CannedReply[] = [
   },
 ];
 
+export const INITIAL_RMA_CLAIMS: RmaClaim[] = [
+  {
+    id: 'RMA-4012',
+    orderId: '#URX-10473',
+    customerName: 'Camille Soriano',
+    customerEmail: 'camille.soriano@hey.com',
+    sku: 'URX-CBF-K72',
+    productName: 'Cozy Upholstered Bed Frame (King · Slate Grey)',
+    type: 'Transit Defect',
+    status: 'Approved',
+    reason: 'Minor seam scuff on left side rail discovered during unpacking.',
+    pickupDate: '2026-12-22',
+    replacementTracking: 'URXF-DVO-1094',
+    resolutionNotes: 'Pickup completed at Lanang Business Park. Replacement rail allocated at Davao Hub.',
+    assignee: 'Clarisse Mendoza',
+    createdAt: '2026-12-21T03:00:00Z',
+    updatedAt: '2026-12-27T09:40:00Z',
+  },
+  {
+    id: 'RMA-4011',
+    orderId: '#URX-10472',
+    customerName: 'Victorino Ramos',
+    customerEmail: 'vramos@phmail.net',
+    sku: 'URX-OCB-Q60',
+    productName: 'Orthocare Balance Mattress (Queen 60×75×8")',
+    type: '10-Year Warranty',
+    status: 'Inspection',
+    reason: 'Customer requested foam sag check and law-tag registration verification.',
+    pickupDate: '2026-12-30',
+    resolutionNotes: 'Scheduled home inspection via Valenzuela QA technician team.',
+    assignee: 'Miguel Santos',
+    createdAt: '2026-12-26T05:20:00Z',
+    updatedAt: '2026-12-27T11:15:00Z',
+  },
+  {
+    id: 'RMA-4010',
+    orderId: '#URX-10479',
+    customerName: 'Angela Reyes',
+    customerEmail: 'angela.reyes@workmail.ph',
+    sku: 'URX-CLQ-Q60',
+    productName: 'Classic Quilted Foam Mattress (Queen 60×75×6")',
+    type: 'Size Exchange',
+    status: 'Requested',
+    reason: 'Bed frame clearance fits Double instead of Queen; plastic seal unopened.',
+    resolutionNotes: 'Awaiting photo confirmation of unopened mattress seal.',
+    assignee: 'Jenor Ricafort',
+    createdAt: '2026-12-28T01:10:00Z',
+    updatedAt: '2026-12-28T01:10:00Z',
+  },
+  {
+    id: 'RMA-4009',
+    orderId: '#URX-10477',
+    customerName: 'Patricia Tan',
+    customerEmail: 'pat.tan@gmail.com',
+    sku: 'URX-SMP-STD',
+    productName: 'Senso Memory Contour Pillow (Standard 40×60 cm)',
+    type: 'Return',
+    status: 'Completed',
+    reason: 'Ordered extra pillow by mistake; returned sealed within 7 days.',
+    pickupDate: '2026-12-26',
+    resolutionNotes: 'Restocked to Valenzuela Main Hub bin P-12.',
+    assignee: 'Katrina Dizon',
+    createdAt: '2026-12-25T16:00:00Z',
+    updatedAt: '2026-12-27T08:00:00Z',
+  },
+];
+
+export const INITIAL_STOCK_TRANSFERS: StockTransfer[] = [
+  {
+    id: 'TRF-881',
+    sku: 'URX-OCM-D54',
+    productName: 'Orthocare Biorytmic Mattress (Double 54×75×9")',
+    quantity: 8,
+    fromHub: 'Valenzuela Main Hub',
+    toHub: 'Mandaue Cebu Hub',
+    status: 'In Transit',
+    requestedBy: 'Jenor Ricafort',
+    referenceNote: 'Replenish Cebu stockout via RoRo freight manifest #MNL-CEB-44.',
+    createdAt: '2026-12-26T08:00:00Z',
+    updatedAt: '2026-12-27T14:30:00Z',
+  },
+  {
+    id: 'TRF-880',
+    sku: 'URX-CBF-K72',
+    productName: 'Cozy Upholstered Bed Frame (King · Slate Grey)',
+    quantity: 6,
+    fromHub: 'Calamba South Hub',
+    toHub: 'Davao Hub',
+    status: 'Requested',
+    requestedBy: 'Paulo Villanueva',
+    referenceNote: 'Safety buffer stock for Davao warranty replacements.',
+    createdAt: '2026-12-28T02:15:00Z',
+    updatedAt: '2026-12-28T02:15:00Z',
+  },
+  {
+    id: 'TRF-879',
+    sku: 'URX-SMP-STD',
+    productName: 'Senso Memory Contour Pillow (Standard 40×60 cm)',
+    quantity: 30,
+    fromHub: 'Valenzuela Main Hub',
+    toHub: 'Calamba South Hub',
+    status: 'Received',
+    requestedBy: 'Clarisse Mendoza',
+    referenceNote: 'Holiday pillow bundle allocation completed.',
+    createdAt: '2026-12-21T07:00:00Z',
+    updatedAt: '2026-12-23T11:20:00Z',
+    receivedAt: '2026-12-23T11:20:00Z',
+  },
+];
+
+export const INITIAL_AUDIT_SESSIONS: InventoryAuditSession[] = [
+  {
+    id: 'AUD-2026-1224',
+    warehouse: 'Valenzuela Main Hub',
+    auditor: 'Jenor Ricafort',
+    status: 'Committed',
+    createdAt: '2026-12-24T17:45:00Z',
+    totalVarianceUnits: -2,
+    totalVarianceValuePhp: -4980,
+    notes: 'Year-end cycle count for Pillows & Orthocare racks A1–A6.',
+    lines: [
+      {
+        sku: 'URX-OCB-Q60',
+        productName: 'Orthocare Balance Mattress (Queen 60×75×8")',
+        systemQty: 18,
+        countedQty: 18,
+        varianceUnits: 0,
+        unitPricePhp: 28990,
+        varianceValuePhp: 0,
+        reasonCode: 'Match',
+      },
+      {
+        sku: 'URX-SMP-STD',
+        productName: 'Senso Memory Contour Pillow (Standard 40×60 cm)',
+        systemQty: 150,
+        countedQty: 148,
+        varianceUnits: -2,
+        unitPricePhp: 2490,
+        varianceValuePhp: -4980,
+        reasonCode: 'Damaged / Scrap',
+      },
+    ],
+  },
+];
+
+export const INITIAL_CUSTOMER_NOTES: CustomerNote[] = [
+  {
+    id: 'cn-1',
+    customerEmail: 'gab.lim@techstudio.ph',
+    author: 'Katrina Dizon',
+    body: 'Repeat corporate buyer for BGC condo units. Always confirm service elevator slot 24h before dispatch.',
+    createdAt: '2026-12-26T12:20:00Z',
+  },
+  {
+    id: 'cn-2',
+    customerEmail: 'camille.soriano@hey.com',
+    author: 'Clarisse Mendoza',
+    body: 'Prioritize QA double-check before loading replacement King Bed Frame rail in Davao.',
+    createdAt: '2026-12-27T10:00:00Z',
+  },
+];
+
 export function createInitialPortalState(): PortalState {
   return {
     orders: INITIAL_ORDERS,
@@ -857,6 +1044,10 @@ export function createInitialPortalState(): PortalState {
     inventory: INITIAL_INVENTORY,
     stockLogs: INITIAL_STOCK_LOGS,
     cannedReplies: INITIAL_CANNED_REPLIES,
+    rmaClaims: INITIAL_RMA_CLAIMS,
+    stockTransfers: INITIAL_STOCK_TRANSFERS,
+    auditSessions: INITIAL_AUDIT_SESSIONS,
+    customerNotes: INITIAL_CUSTOMER_NOTES,
     lastSyncedAt: '2026-12-28T05:12:00Z',
   };
 }

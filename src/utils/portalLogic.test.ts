@@ -1,19 +1,37 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  applyAuditCommit,
+  applyOrderRefund,
   applyStockAdjustment,
+  autoEscalateOverdueTickets,
+  buildCourierRegionSla,
   buildCsvDocument,
+  buildCustomerDirectory,
   buildDailyOrderSeries,
+  buildDispatchManifestRows,
   buildInventoryCategoryStats,
+  buildShiftSummaryCsv,
+  buildSkuReorderForecast,
+  buildTicketBreakdowns,
   calculateAverageResolutionHours,
   calculateDashboardKpis,
+  calculateRefundSummary,
+  calculateSlaState,
+  computeAuditVariances,
   escapeCsvCell,
   filterInquiries,
   filterOrders,
   getAvailableStock,
   getStockHealth,
 } from './portalLogic';
-import { INITIAL_INQUIRIES, INITIAL_INVENTORY, INITIAL_ORDERS } from '../data/seedData';
+import {
+  INITIAL_CUSTOMER_NOTES,
+  INITIAL_INQUIRIES,
+  INITIAL_INVENTORY,
+  INITIAL_ORDERS,
+  INITIAL_RMA_CLAIMS,
+} from '../data/seedData';
 
 test('getStockHealth classifies Out of Stock, Low Stock, and In Stock accurately', () => {
   assert.equal(getStockHealth({ onHand: 0, reorderPoint: 10 }), 'Out of Stock');
@@ -38,6 +56,73 @@ test('applyStockAdjustment updates stock level and prevents negative inventory',
   const clamped = applyStockAdjustment(INITIAL_INVENTORY, 'URX-OCB-K72', -50, '2026-12-28T10:00:00Z');
   assert.ok(clamped);
   assert.equal(clamped.newQty, 0);
+});
+
+test('calculateRefundSummary and applyOrderRefund handle partial and full refunds safely', () => {
+  const baseOrder = INITIAL_ORDERS[0]; // total 31480
+  assert.deepEqual(calculateRefundSummary(baseOrder), {
+    refundedPhp: 0,
+    remainingPhp: 31480,
+    isFullyRefunded: false,
+  });
+
+  const partial = applyOrderRefund(baseOrder, 2490, 'Pillow return', true, 'Jenor', 'workspace', '2026-12-28T12:00:00Z');
+  assert.equal(partial.paymentStatus, 'partially_refunded');
+  assert.equal(partial.refundedPhp, 2490);
+  assert.equal(partial.refunds?.length, 1);
+
+  const full = applyOrderRefund(partial, 999999, 'Remaining balance', false, 'Jenor', 'shopify', '2026-12-28T13:00:00Z');
+  assert.equal(full.paymentStatus, 'refunded');
+  assert.equal(full.refundedPhp, baseOrder.totalPhp);
+  assert.equal(calculateRefundSummary(full).isFullyRefunded, true);
+});
+
+test('calculateSlaState and autoEscalateOverdueTickets detect and escalate breached tickets', () => {
+  const nowIso = '2026-12-28T20:00:00Z';
+  const nowMs = new Date(nowIso).getTime();
+
+  const breached = calculateSlaState(INITIAL_INQUIRIES[0], nowMs); // TKT-2041 created 03:45Z, 4h SLA
+  assert.equal(breached.state, 'Breached');
+  assert.ok(breached.label.includes('overdue'));
+
+  const resolved = calculateSlaState(
+    INITIAL_INQUIRIES.find((t) => t.status === 'Resolved')!,
+    nowMs
+  );
+  assert.equal(resolved.state, 'Resolved');
+
+  const { updatedInquiries, escalatedCount } = autoEscalateOverdueTickets(INITIAL_INQUIRIES, nowIso);
+  assert.ok(escalatedCount >= 2);
+  const t2034 = updatedInquiries.find((t) => t.id === 'TKT-2034');
+  assert.equal(t2034?.priority, 'Urgent');
+  assert.ok(t2034?.escalatedAt);
+});
+
+test('buildCustomerDirectory aggregates orders, LTV, tickets, RMAs, and repeat-issue flags', () => {
+  const directory = buildCustomerDirectory(
+    INITIAL_ORDERS,
+    INITIAL_INQUIRIES,
+    INITIAL_RMA_CLAIMS,
+    INITIAL_CUSTOMER_NOTES
+  );
+  assert.ok(directory.length >= 10);
+  const camille = directory.find((c) => c.email === 'camille.soriano@hey.com');
+  assert.ok(camille);
+  assert.equal(camille.rmaCount >= 1, true);
+  assert.equal(camille.repeatIssueFlag, true);
+});
+
+test('computeAuditVariances and applyAuditCommit calculate unit/value variance and commit counts', () => {
+  const sample = INITIAL_INVENTORY.slice(0, 2); // Q60: 18, K72: 7
+  const report = computeAuditVariances(sample, { 'URX-OCB-Q60': 16, 'URX-OCB-K72': 9 });
+  assert.equal(report.totalVarianceUnits, 0);
+  assert.equal(report.lines[0].varianceUnits, -2);
+  assert.equal(report.lines[0].varianceValuePhp, -2 * sample[0].unitPricePhp);
+  assert.equal(report.lines[1].varianceUnits, 2);
+
+  const committed = applyAuditCommit(sample, report.lines, '2026-12-28T15:00:00Z');
+  assert.equal(committed[0].onHand, 16);
+  assert.equal(committed[1].onHand, 9);
 });
 
 test('filterOrders matches by order ID, customer name, tracking number, status, and region', () => {
@@ -79,7 +164,7 @@ test('calculateDashboardKpis returns consistent operational totals', () => {
   assert.equal(kpis.avgResolutionHours, 2.3);
 });
 
-test('buildDailyOrderSeries and buildInventoryCategoryStats aggregate without empty gaps', () => {
+test('analytics helpers compute daily series, courier SLA, SKU forecast, and ticket breakdowns', () => {
   const series7 = buildDailyOrderSeries(INITIAL_ORDERS, 7);
   assert.equal(series7.length, 7);
   assert.ok(series7.every((pt) => pt.orders > 0 && pt.revenuePhp > 0));
@@ -87,6 +172,30 @@ test('buildDailyOrderSeries and buildInventoryCategoryStats aggregate without em
   const cats = buildInventoryCategoryStats(INITIAL_INVENTORY);
   assert.ok(cats.length >= 4);
   assert.ok(cats.every((c) => c.onHand >= c.available));
+
+  const sla = buildCourierRegionSla(INITIAL_ORDERS);
+  assert.equal(sla.length, 4);
+  assert.ok(sla.every((r) => r.onTimePct >= 0 && r.onTimePct <= 100));
+
+  const forecast = buildSkuReorderForecast(INITIAL_INVENTORY, INITIAL_ORDERS);
+  assert.equal(forecast.length, INITIAL_INVENTORY.length);
+  assert.equal(forecast[0].daysRemaining, 0); // out-of-stock SKU floats to top
+
+  const breakdowns = buildTicketBreakdowns(INITIAL_INQUIRIES);
+  assert.ok(breakdowns.byChannel.length >= 4);
+  assert.ok(breakdowns.byCategory.length >= 4);
+
+  const manifest = buildDispatchManifestRows(INITIAL_ORDERS.slice(0, 2));
+  assert.equal(manifest.length, 2);
+
+  const shiftCsv = buildShiftSummaryCsv(
+    INITIAL_ORDERS,
+    INITIAL_INQUIRIES,
+    INITIAL_INVENTORY,
+    INITIAL_RMA_CLAIMS,
+    '2026-12-28T20:00:00Z'
+  );
+  assert.ok(shiftCsv.includes('Breached SLA Tickets'));
 });
 
 test('escapeCsvCell neutralizes spreadsheet formula injection', () => {

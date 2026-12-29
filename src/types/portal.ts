@@ -3,8 +3,11 @@ export type PortalView =
   | 'orders'
   | 'tracking'
   | 'inquiries'
+  | 'rma'
+  | 'customers'
   | 'inventory'
   | 'analytics'
+  | 'users'
   | 'settings';
 
 export type OrderStatus =
@@ -17,11 +20,19 @@ export type OrderStatus =
 
 export type DeliveryRegion = 'Metro Manila' | 'Luzon' | 'Visayas' | 'Mindanao';
 
+export type WarehouseHub =
+  | 'Valenzuela Main Hub'
+  | 'Calamba South Hub'
+  | 'Mandaue Cebu Hub'
+  | 'Davao Hub';
+
 export type StockHealth = 'In Stock' | 'Low Stock' | 'Out of Stock';
 
 export type InquiryStatus = 'Open' | 'In Progress' | 'Waiting Customer' | 'Resolved';
 
 export type InquiryPriority = 'Urgent' | 'High' | 'Normal' | 'Low';
+
+export type SlaState = 'On Track' | 'At Risk' | 'Breached' | 'Resolved';
 
 export type InquiryCategory =
   | 'Order Tracking'
@@ -31,10 +42,32 @@ export type InquiryCategory =
   | 'Billing / Refund'
   | 'Delivery Reschedule';
 
+export type RmaType = '10-Year Warranty' | 'Return' | 'Size Exchange' | 'Transit Defect';
+
+export type RmaStatus =
+  | 'Requested'
+  | 'Inspection'
+  | 'Approved'
+  | 'Replacement Dispatched'
+  | 'Completed'
+  | 'Denied';
+
+export type TransferStatus = 'Requested' | 'In Transit' | 'Received' | 'Cancelled';
+
 export interface OrderNote {
   id: string;
   author: string;
   body: string;
+  createdAt: string;
+}
+
+export interface OrderRefund {
+  id: string;
+  amountPhp: number;
+  reason: string;
+  restock: boolean;
+  actor: string;
+  source: 'shopify' | 'workspace';
   createdAt: string;
 }
 
@@ -61,7 +94,10 @@ export interface Order {
   customerEmail: string;
   customerPhone: string;
   createdAt: string;
+  deliveredAt?: string;
   totalPhp: number;
+  refundedPhp?: number;
+  refunds?: OrderRefund[];
   paymentMethod: string;
   paymentStatus: 'paid' | 'pending' | 'refunded' | 'partially_refunded';
   status: OrderStatus;
@@ -70,6 +106,7 @@ export interface Order {
   region: DeliveryRegion;
   courier: string;
   trackingNumber: string;
+  trackingUrl?: string;
   eta: string;
   cancelReason?: string;
   items: OrderLineItem[];
@@ -102,7 +139,26 @@ export interface InquiryTicket {
   updatedAt: string;
   resolvedAt?: string;
   slaTargetHours: number;
+  escalatedAt?: string;
   messages: TicketMessage[];
+}
+
+export interface RmaClaim {
+  id: string;
+  orderId: string;
+  customerName: string;
+  customerEmail: string;
+  sku: string;
+  productName: string;
+  type: RmaType;
+  status: RmaStatus;
+  reason: string;
+  pickupDate?: string;
+  replacementTracking?: string;
+  resolutionNotes: string;
+  assignee: string;
+  createdAt: string;
+  updatedAt: string;
 }
 
 export interface StockAdjustmentLog {
@@ -117,12 +173,86 @@ export interface StockAdjustmentLog {
   createdAt: string;
 }
 
+export interface StockTransfer {
+  id: string;
+  sku: string;
+  productName: string;
+  quantity: number;
+  fromHub: WarehouseHub;
+  toHub: WarehouseHub;
+  status: TransferStatus;
+  requestedBy: string;
+  referenceNote: string;
+  createdAt: string;
+  updatedAt: string;
+  receivedAt?: string;
+}
+
+export interface AuditLine {
+  sku: string;
+  productName: string;
+  systemQty: number;
+  countedQty: number;
+  varianceUnits: number;
+  unitPricePhp: number;
+  varianceValuePhp: number;
+  reasonCode: 'Match' | 'Shrinkage / Loss' | 'Unlogged Restock' | 'Damaged / Scrap' | 'Picking Error';
+}
+
+export interface InventoryAuditSession {
+  id: string;
+  warehouse: WarehouseHub;
+  auditor: string;
+  status: 'Committed';
+  createdAt: string;
+  totalVarianceUnits: number;
+  totalVarianceValuePhp: number;
+  notes: string;
+  lines: AuditLine[];
+}
+
+export interface CustomerNote {
+  id: string;
+  customerEmail: string;
+  author: string;
+  body: string;
+  createdAt: string;
+}
+
+export interface CustomerProfile {
+  email: string;
+  name: string;
+  phone: string;
+  city: string;
+  region: DeliveryRegion;
+  lifetimeValuePhp: number;
+  orderCount: number;
+  openTicketCount: number;
+  totalTicketCount: number;
+  rmaCount: number;
+  repeatIssueFlag: boolean;
+  isVip: boolean;
+  lastOrderDate: string;
+  orders: Order[];
+  tickets: InquiryTicket[];
+  rmas: RmaClaim[];
+  notes: CustomerNote[];
+}
+
+export interface WebhookEventSummary {
+  id: string;
+  topic: string;
+  shopifyDomain: string;
+  orderRef: string;
+  receivedAt: string;
+}
+
 export interface InventoryItem {
   sku: string;
   name: string;
   category: 'Orthocare' | 'Foam Mattresses' | 'Specialty Mattresses' | 'Pillows & Accessories' | 'Bed Frames';
   sizeVariant: string;
-  warehouse: 'Valenzuela Main Hub' | 'Calamba South Hub' | 'Mandaue Cebu Hub' | 'Davao Hub';
+  warehouse: WarehouseHub;
   onHand: number;
   reserved: number;
   reorderPoint: number;
@@ -144,10 +274,31 @@ export interface ShopifyStatusResponse {
   mode: 'live' | 'local-workspace' | 'error';
   storeDomain: string;
   apiVersion: string;
+  webhookSecretConfigured?: boolean;
   shopName?: string;
   currency?: string;
   timezone?: string;
   message: string;
+}
+
+export interface ShopifyCredentialsStatus {
+  d1Bound: boolean;
+  encryptionEnabled: boolean;
+  source: 'd1' | 'env' | 'memory' | 'none';
+  storeUrl: string;
+  apiVersion: string;
+  clientId: string;
+  hasClientSecret: boolean;
+  clientSecretLast4: string;
+  hasAccessToken: boolean;
+  tokenPrefix: string;
+  tokenLast4: string;
+  tokenScope: string;
+  tokenExpiresIn: number | null;
+  tokenExpiresAt: string | null;
+  tokenGeneratedAt: string | null;
+  updatedAt: string | null;
+  message?: string;
 }
 
 export interface PortalState {
@@ -156,5 +307,29 @@ export interface PortalState {
   inventory: InventoryItem[];
   stockLogs: StockAdjustmentLog[];
   cannedReplies: CannedReply[];
+  rmaClaims: RmaClaim[];
+  stockTransfers: StockTransfer[];
+  auditSessions: InventoryAuditSession[];
+  customerNotes: CustomerNote[];
   lastSyncedAt: string;
+}
+
+export type UserRole = 'admin' | 'manager' | 'agent' | 'viewer';
+
+export interface AuthUser {
+  id: string;
+  email: string;
+  fullName: string;
+  role: UserRole;
+  isActive: boolean;
+  createdBy: string | null;
+  lastLoginAt: string | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface AuthSessionResponse {
+  token: string;
+  expiresAt: string;
+  user: AuthUser;
 }

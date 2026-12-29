@@ -4,13 +4,55 @@ import fs from 'fs';
 import path from 'path';
 import { fileURLToPath } from 'url';
 import {
+  buildPublicCredentialsStatus,
   getShopifyConfig,
   normalizeShopifyOrder,
+  normalizeStoreDomain,
+  requestShopifyClientCredentialsToken,
+  SAFE_API_VERSION_REGEX,
   SAFE_ORDER_ID_REGEX,
+  SAFE_SKU_REGEX,
   sanitizeCancelBody,
+  sanitizeFulfillmentBody,
   sanitizeOrderPatchBody,
+  sanitizeRefundBody,
+  ShopifyConfig,
   shopifyRequest,
+  StoredShopifyCredentials,
+  verifyShopifyHmac,
 } from './functions/_shared/shopify';
+import {
+  DEFAULT_ADMIN_SEED,
+  generateSessionToken,
+  generateUserId,
+  hashPassword,
+  hashSessionToken,
+  hasPermission,
+  MIN_PASSWORD_LENGTH,
+  normalizeEmail,
+  normalizeRole,
+  Permission,
+  PublicUser,
+  ROLE_PERMISSIONS,
+  SESSION_TTL_MS,
+  StoredUserRecord,
+  toPublicUser,
+  validatePassword,
+  verifyPassword,
+} from './functions/_shared/auth';
+
+const SAFE_USER_ID_REGEX = /^[a-zA-Z0-9_-]{3,80}$/;
+
+function timingSafeTextEqual(a: string, b: string): boolean {
+  const maxLen = Math.max(a.length, b.length);
+  let mismatch = a.length ^ b.length;
+  for (let i = 0; i < maxLen; i += 1) {
+    const ca = i < a.length ? a.charCodeAt(i) : 0;
+    const cb = i < b.length ? b.charCodeAt(i) : 0;
+    mismatch |= ca ^ cb;
+  }
+  return mismatch === 0;
+}
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -20,7 +62,104 @@ const PORT = Number(process.env.PORT || 3000);
 function createApp() {
   const app = express();
   app.disable('x-powered-by');
-  app.use(express.json({ limit: '512kb' }));
+
+  // In-memory store for local Express preview only (no plaintext secret files written to disk).
+  // When deployed to Cloudflare Pages, /functions/api/shopify/credentials/* persists to D1.
+  let memoryCredentials: StoredShopifyCredentials | null = null;
+  const memoryUsers = new Map<string, StoredUserRecord>();
+  const memorySessions = new Map<string, { userId: string; expiresAt: number }>();
+
+  const seedNow = new Date().toISOString();
+  const initialAdminEmail = normalizeEmail(process.env.ADMIN_EMAIL) || DEFAULT_ADMIN_SEED.email;
+  memoryUsers.set(DEFAULT_ADMIN_SEED.id, {
+    id: DEFAULT_ADMIN_SEED.id,
+    email: initialAdminEmail,
+    fullName: DEFAULT_ADMIN_SEED.fullName,
+    role: 'admin',
+    passwordHash: DEFAULT_ADMIN_SEED.passwordHash,
+    isActive: true,
+    createdBy: 'system-seed',
+    lastLoginAt: null,
+    createdAt: seedNow,
+    updatedAt: seedNow,
+  });
+
+  const findMemoryUserByEmail = (email: string): StoredUserRecord | null => {
+    const target = email.toLowerCase();
+    for (const user of memoryUsers.values()) {
+      if (user.email.toLowerCase() === target) return user;
+    }
+    return null;
+  };
+
+  const countMemoryActiveAdmins = (): number => {
+    let count = 0;
+    for (const user of memoryUsers.values()) {
+      if (user.role === 'admin' && user.isActive) count += 1;
+    }
+    return count;
+  };
+
+  const revokeMemoryUserSessions = (userId: string, exceptHash?: string) => {
+    for (const [hash, sess] of memorySessions.entries()) {
+      if (sess.userId === userId && hash !== exceptHash) {
+        memorySessions.delete(hash);
+      }
+    }
+  };
+
+  const extractExpressBearer = (req: Request): string | null => {
+    const header = String(req.headers.authorization || '');
+    if (!header.startsWith('Bearer ')) return null;
+    const token = header.slice(7).trim();
+    if (token.length < 20 || token.length > 256) return null;
+    return token;
+  };
+
+  const requireExpressAuth = async (
+    req: Request,
+    res: Response,
+    permission?: Permission
+  ): Promise<{ user: PublicUser; tokenHash: string } | null> => {
+    const token = extractExpressBearer(req);
+    if (!token) {
+      res.status(401).json({ error: 'Authentication required. Please sign in.' });
+      return null;
+    }
+    const tokenHash = await hashSessionToken(token);
+    const sess = memorySessions.get(tokenHash);
+    if (!sess || sess.expiresAt <= Date.now()) {
+      memorySessions.delete(tokenHash);
+      res.status(401).json({ error: 'Your session has expired or is invalid. Please sign in again.' });
+      return null;
+    }
+    const user = memoryUsers.get(sess.userId);
+    if (!user || !user.isActive) {
+      memorySessions.delete(tokenHash);
+      res.status(401).json({ error: 'Your account is inactive or no longer exists.' });
+      return null;
+    }
+    if (permission && !hasPermission(user.role, permission)) {
+      res.status(403).json({ error: 'You do not have permission to perform this action.' });
+      return null;
+    }
+    return { user: toPublicUser(user), tokenHash };
+  };
+
+  const resolveExpressShopifyConfig = (): ShopifyConfig => {
+    const base = getShopifyConfig(process.env);
+    if (memoryCredentials) {
+      const token = memoryCredentials.accessToken.trim() || base.accessToken;
+      return {
+        storeDomain: memoryCredentials.storeUrl || base.storeDomain,
+        apiVersion: memoryCredentials.apiVersion || base.apiVersion,
+        hasToken: token.length > 0,
+        accessToken: token,
+        webhookSecret: base.webhookSecret,
+      };
+    }
+    return base;
+  };
 
   app.use((_req, res, next) => {
     res.setHeader('X-Content-Type-Options', 'nosniff');
@@ -28,12 +167,559 @@ function createApp() {
     next();
   });
 
+  // Register raw body parser for webhook HMAC-SHA256 verification before express.json()
+  app.post(
+    '/api/shopify/webhooks',
+    express.raw({ type: '*/*', limit: '512kb' }),
+    async (req: Request, res: Response) => {
+      const config = getShopifyConfig(process.env);
+      const rawBody = Buffer.isBuffer(req.body)
+        ? req.body.toString('utf8')
+        : typeof req.body === 'string'
+          ? req.body
+          : '';
+      const topic = String(req.headers['x-shopify-topic'] || 'unknown').slice(0, 80);
+      const shopDomain = String(req.headers['x-shopify-shop-domain'] || '').slice(0, 120);
+      const hmacHeader = String(req.headers['x-shopify-hmac-sha256'] || '');
+
+      if (!config.webhookSecret) {
+        res.status(503).json({
+          error:
+            'SHOPIFY_WEBHOOK_SECRET is not configured. Configure it in server Secrets (or Cloudflare Pages Secrets) to accept live webhooks.',
+        });
+        return;
+      }
+
+      const valid = await verifyShopifyHmac(rawBody, hmacHeader, config.webhookSecret);
+      if (!valid) {
+        res.status(401).json({ error: 'Invalid webhook HMAC signature.' });
+        return;
+      }
+
+      let parsed: Record<string, unknown> = {};
+      try {
+        parsed = JSON.parse(rawBody) as Record<string, unknown>;
+      } catch {
+        res.status(400).json({ error: 'Invalid JSON webhook body.' });
+        return;
+      }
+
+      const orderRef = String(parsed.name || parsed.order_id || parsed.id || '').slice(0, 64);
+      const eventId = `wh-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+      const receivedAt = new Date().toISOString();
+
+      res.json({
+        accepted: true,
+        id: eventId,
+        topic,
+        shopDomain,
+        orderRef,
+        persistedToD1: false,
+        receivedAt,
+      });
+    }
+  );
+
+  app.use(express.json({ limit: '950kb' }));
+
   app.get('/api/health', (_req: Request, res: Response) => {
     res.json({ status: 'ok', runtime: 'node-express', timestamp: new Date().toISOString() });
   });
 
-  app.get('/api/shopify/status', async (_req: Request, res: Response) => {
-    const config = getShopifyConfig(process.env);
+  // --- Auth & RBAC routes (mirrors Cloudflare Pages Functions + D1) ---
+  app.get('/api/auth/status', (_req: Request, res: Response) => {
+    res.json({
+      d1Bound: false,
+      hasUsers: memoryUsers.size > 0,
+      needsSetup: memoryUsers.size === 0,
+    });
+  });
+
+  app.post('/api/auth/login', async (req: Request, res: Response) => {
+    const body = (req.body && typeof req.body === 'object' ? req.body : {}) as {
+      email?: unknown;
+      password?: unknown;
+    };
+    const email = normalizeEmail(body.email);
+    const password = typeof body.password === 'string' ? body.password : '';
+    if (!email || !password) {
+      res.status(400).json({ error: 'Please enter both your email address and password.' });
+      return;
+    }
+
+    const user = findMemoryUserByEmail(email);
+    const envAdminEmail = normalizeEmail(process.env.ADMIN_EMAIL) || DEFAULT_ADMIN_SEED.email;
+    const envAdminPassword = (process.env.ADMIN_PASSWORD || '').trim();
+
+    let valid = false;
+    if (envAdminPassword && email === envAdminEmail && timingSafeTextEqual(password, envAdminPassword)) {
+      valid = true;
+    } else if (user) {
+      valid = await verifyPassword(password, user.passwordHash);
+    }
+
+    if (!user || !valid) {
+      res.status(401).json({ error: 'Invalid email address or password.' });
+      return;
+    }
+    if (!user.isActive) {
+      res.status(403).json({ error: 'This account has been deactivated. Contact your administrator.' });
+      return;
+    }
+
+    const nowIso = new Date().toISOString();
+    user.lastLoginAt = nowIso;
+    user.updatedAt = nowIso;
+
+    const token = generateSessionToken();
+    const tokenHash = await hashSessionToken(token);
+    const expiresAtMs = Date.now() + SESSION_TTL_MS;
+    memorySessions.set(tokenHash, { userId: user.id, expiresAt: expiresAtMs });
+
+    res.json({
+      token,
+      expiresAt: new Date(expiresAtMs).toISOString(),
+      user: toPublicUser(user),
+      permissions: ROLE_PERMISSIONS[user.role],
+    });
+  });
+
+  app.post('/api/auth/logout', async (req: Request, res: Response) => {
+    const token = extractExpressBearer(req);
+    if (token) {
+      const tokenHash = await hashSessionToken(token);
+      memorySessions.delete(tokenHash);
+    }
+    res.json({ signedOut: true });
+  });
+
+  app.get('/api/auth/me', async (req: Request, res: Response) => {
+    const auth = await requireExpressAuth(req, res);
+    if (!auth) return;
+    res.json({ user: auth.user, permissions: ROLE_PERMISSIONS[auth.user.role] });
+  });
+
+  app.post('/api/auth/change-password', async (req: Request, res: Response) => {
+    const auth = await requireExpressAuth(req, res);
+    if (!auth) return;
+
+    const body = (req.body && typeof req.body === 'object' ? req.body : {}) as {
+      currentPassword?: unknown;
+      newPassword?: unknown;
+    };
+    const currentPassword = typeof body.currentPassword === 'string' ? body.currentPassword : '';
+    const newPassword = validatePassword(body.newPassword);
+    if (!currentPassword) {
+      res.status(400).json({ error: 'Current password is required.' });
+      return;
+    }
+    if (!newPassword) {
+      res.status(400).json({ error: `New password must be at least ${MIN_PASSWORD_LENGTH} characters long.` });
+      return;
+    }
+
+    const user = memoryUsers.get(auth.user.id);
+    if (!user) {
+      res.status(404).json({ error: 'Account not found.' });
+      return;
+    }
+    const ok = await verifyPassword(currentPassword, user.passwordHash);
+    if (!ok) {
+      res.status(401).json({ error: 'Current password is incorrect.' });
+      return;
+    }
+
+    user.passwordHash = await hashPassword(newPassword);
+    user.updatedAt = new Date().toISOString();
+    revokeMemoryUserSessions(user.id, auth.tokenHash);
+    res.json({ updated: true, message: 'Your password has been updated.' });
+  });
+
+  app.get('/api/users', async (req: Request, res: Response) => {
+    const auth = await requireExpressAuth(req, res, 'users:manage');
+    if (!auth) return;
+    const users = Array.from(memoryUsers.values()).map(toPublicUser);
+    res.json({ users });
+  });
+
+  app.post('/api/users', async (req: Request, res: Response) => {
+    const auth = await requireExpressAuth(req, res, 'users:manage');
+    if (!auth) return;
+
+    const body = (req.body && typeof req.body === 'object' ? req.body : {}) as {
+      email?: unknown;
+      fullName?: unknown;
+      role?: unknown;
+      password?: unknown;
+    };
+    const email = normalizeEmail(body.email);
+    if (!email) {
+      res.status(400).json({ error: 'Please provide a valid email address.' });
+      return;
+    }
+    const fullName = typeof body.fullName === 'string' ? body.fullName.trim().slice(0, 120) : '';
+    if (!fullName) {
+      res.status(400).json({ error: 'Full name is required.' });
+      return;
+    }
+    const role = normalizeRole(body.role);
+    if (!role) {
+      res.status(400).json({ error: 'Invalid role. Choose admin, manager, agent, or viewer.' });
+      return;
+    }
+    const password = validatePassword(body.password);
+    if (!password) {
+      res.status(400).json({ error: `Temporary password must be at least ${MIN_PASSWORD_LENGTH} characters long.` });
+      return;
+    }
+    if (findMemoryUserByEmail(email)) {
+      res.status(409).json({ error: 'A user with this email address already exists.' });
+      return;
+    }
+
+    const id = generateUserId();
+    const passwordHash = await hashPassword(password);
+    const nowIso = new Date().toISOString();
+    const created: StoredUserRecord = {
+      id,
+      email,
+      fullName,
+      role,
+      passwordHash,
+      isActive: true,
+      createdBy: auth.user.email,
+      lastLoginAt: null,
+      createdAt: nowIso,
+      updatedAt: nowIso,
+    };
+    memoryUsers.set(id, created);
+    res.status(201).json({
+      user: toPublicUser(created),
+      message: `Created ${role} account for ${fullName}.`,
+    });
+  });
+
+  app.patch('/api/users/:userId', async (req: Request, res: Response) => {
+    const auth = await requireExpressAuth(req, res, 'users:manage');
+    if (!auth) return;
+
+    const userId = String(req.params.userId || '').trim();
+    if (!SAFE_USER_ID_REGEX.test(userId)) {
+      res.status(400).json({ error: 'Invalid user ID.' });
+      return;
+    }
+    const target = memoryUsers.get(userId);
+    if (!target) {
+      res.status(404).json({ error: 'User not found.' });
+      return;
+    }
+
+    const body = (req.body && typeof req.body === 'object' ? req.body : {}) as {
+      fullName?: unknown;
+      role?: unknown;
+      isActive?: unknown;
+      password?: unknown;
+    };
+    const nextFullName =
+      typeof body.fullName === 'string' && body.fullName.trim()
+        ? body.fullName.trim().slice(0, 120)
+        : target.fullName;
+    const nextRole = body.role !== undefined ? normalizeRole(body.role) : target.role;
+    if (!nextRole) {
+      res.status(400).json({ error: 'Invalid role specified.' });
+      return;
+    }
+    const nextIsActive = typeof body.isActive === 'boolean' ? body.isActive : target.isActive;
+
+    if (target.id === auth.user.id && (nextRole !== 'admin' || !nextIsActive)) {
+      res.status(400).json({ error: 'You cannot remove your own admin role or deactivate your own account.' });
+      return;
+    }
+    if (target.role === 'admin' && target.isActive && (nextRole !== 'admin' || !nextIsActive)) {
+      if (countMemoryActiveAdmins() <= 1) {
+        res.status(400).json({ error: 'At least one active administrator account is required.' });
+        return;
+      }
+    }
+
+    let passwordChanged = false;
+    if (typeof body.password === 'string' && body.password.length > 0) {
+      const validPass = validatePassword(body.password);
+      if (!validPass) {
+        res.status(400).json({ error: `New password must be at least ${MIN_PASSWORD_LENGTH} characters long.` });
+        return;
+      }
+      target.passwordHash = await hashPassword(validPass);
+      passwordChanged = true;
+    }
+
+    const roleChanged = nextRole !== target.role;
+    target.fullName = nextFullName;
+    target.role = nextRole;
+    target.isActive = nextIsActive;
+    target.updatedAt = new Date().toISOString();
+
+    if (!nextIsActive || passwordChanged || roleChanged) {
+      revokeMemoryUserSessions(target.id, target.id === auth.user.id ? auth.tokenHash : undefined);
+    }
+
+    res.json({ user: toPublicUser(target), message: `Updated ${target.fullName}.` });
+  });
+
+  app.delete('/api/users/:userId', async (req: Request, res: Response) => {
+    const auth = await requireExpressAuth(req, res, 'users:manage');
+    if (!auth) return;
+
+    const userId = String(req.params.userId || '').trim();
+    if (!SAFE_USER_ID_REGEX.test(userId)) {
+      res.status(400).json({ error: 'Invalid user ID.' });
+      return;
+    }
+    if (userId === auth.user.id) {
+      res.status(400).json({ error: 'You cannot delete your own account.' });
+      return;
+    }
+    const target = memoryUsers.get(userId);
+    if (!target) {
+      res.status(404).json({ error: 'User not found.' });
+      return;
+    }
+    if (target.role === 'admin' && target.isActive && countMemoryActiveAdmins() <= 1) {
+      res.status(400).json({ error: 'Cannot delete the last active administrator.' });
+      return;
+    }
+    revokeMemoryUserSessions(target.id);
+    memoryUsers.delete(target.id);
+    res.json({ deleted: true, id: target.id, message: `Deleted account ${target.email}.` });
+  });
+
+  // D1 workspace endpoints mirror Cloudflare Pages Functions (graceful local fallback in Node dev)
+  app.get('/api/workspace', async (req: Request, res: Response) => {
+    const auth = await requireExpressAuth(req, res, 'workspace:read');
+    if (!auth) return;
+    res.json({
+      d1Bound: false,
+      state: null,
+      webhookEvents: [],
+      message:
+        'Cloudflare D1 binding (DB) is active when deployed on Cloudflare Pages. Using browser local workspace mode.',
+    });
+  });
+
+  app.put('/api/workspace', async (req: Request, res: Response) => {
+    const auth = await requireExpressAuth(req, res, 'workspace:write');
+    if (!auth) return;
+    res.json({
+      d1Bound: false,
+      saved: false,
+      message: 'Cloudflare D1 binding (DB) is not configured in local Express preview.',
+    });
+  });
+
+  app.get('/api/shopify/credentials', async (req: Request, res: Response) => {
+    const auth = await requireExpressAuth(req, res, 'shopify:credentials');
+    if (!auth) return;
+    const encryptionEnabled = Boolean((process.env.TOKEN_ENCRYPTION_KEY || '').trim());
+    const envStoreUrl = normalizeStoreDomain(process.env.SHOPIFY_STORE_DOMAIN || '') || 'uratex-philippines.myshopify.com';
+    const envApiVersion = SAFE_API_VERSION_REGEX.test((process.env.SHOPIFY_API_VERSION || '').trim())
+      ? (process.env.SHOPIFY_API_VERSION || '').trim()
+      : '2025-01';
+
+    if (memoryCredentials) {
+      res.json(
+        buildPublicCredentialsStatus(memoryCredentials, {
+          d1Bound: false,
+          encryptionEnabled,
+          source: 'memory',
+        })
+      );
+      return;
+    }
+
+    const envCreds: StoredShopifyCredentials = {
+      storeUrl: envStoreUrl,
+      apiVersion: envApiVersion,
+      clientId: (process.env.SHOPIFY_CLIENT_ID || '').trim(),
+      clientSecret: (process.env.SHOPIFY_CLIENT_SECRET || '').trim(),
+      accessToken: (process.env.SHOPIFY_ADMIN_ACCESS_TOKEN || '').trim(),
+      tokenScope: '',
+      tokenExpiresIn: null,
+      tokenExpiresAt: null,
+      tokenGeneratedAt: null,
+      updatedAt: null,
+    };
+    const hasAnyEnv = Boolean(envCreds.clientId || envCreds.clientSecret || envCreds.accessToken);
+    res.json(
+      buildPublicCredentialsStatus(envCreds, {
+        d1Bound: false,
+        encryptionEnabled,
+        source: hasAnyEnv ? 'env' : 'none',
+      })
+    );
+  });
+
+  app.put('/api/shopify/credentials', async (req: Request, res: Response) => {
+    const auth = await requireExpressAuth(req, res, 'shopify:credentials');
+    if (!auth) return;
+    const body = (req.body && typeof req.body === 'object' ? req.body : {}) as {
+      storeUrl?: unknown;
+      clientId?: unknown;
+      clientSecret?: unknown;
+      apiVersion?: unknown;
+    };
+
+    const storeUrl = normalizeStoreDomain(typeof body.storeUrl === 'string' ? body.storeUrl : '');
+    if (!storeUrl) {
+      res.status(400).json({
+        error: 'Please provide a valid Shopify store URL (for example: uratex-philippines.myshopify.com).',
+      });
+      return;
+    }
+
+    const clientId = typeof body.clientId === 'string' ? body.clientId.trim().slice(0, 200) : '';
+    if (!clientId) {
+      res.status(400).json({ error: 'Client ID is required.' });
+      return;
+    }
+
+    const rawApiVersion = typeof body.apiVersion === 'string' ? body.apiVersion.trim() : '2025-01';
+    const apiVersion = SAFE_API_VERSION_REGEX.test(rawApiVersion) ? rawApiVersion : '2025-01';
+    const incomingSecret = typeof body.clientSecret === 'string' ? body.clientSecret.trim().slice(0, 300) : '';
+
+    const clientSecret =
+      incomingSecret || memoryCredentials?.clientSecret || (process.env.SHOPIFY_CLIENT_SECRET || '').trim();
+    if (!clientSecret) {
+      res.status(400).json({
+        error: 'Client secret is required when saving credentials for the first time.',
+      });
+      return;
+    }
+
+    const credentialsChanged =
+      memoryCredentials &&
+      (memoryCredentials.storeUrl !== storeUrl ||
+        memoryCredentials.clientId !== clientId ||
+        (incomingSecret.length > 0 && incomingSecret !== memoryCredentials.clientSecret));
+
+    memoryCredentials = {
+      storeUrl,
+      apiVersion,
+      clientId,
+      clientSecret,
+      accessToken: credentialsChanged ? '' : memoryCredentials?.accessToken || '',
+      tokenScope: credentialsChanged ? '' : memoryCredentials?.tokenScope || '',
+      tokenExpiresIn: credentialsChanged ? null : memoryCredentials?.tokenExpiresIn ?? null,
+      tokenExpiresAt: credentialsChanged ? null : memoryCredentials?.tokenExpiresAt || null,
+      tokenGeneratedAt: credentialsChanged ? null : memoryCredentials?.tokenGeneratedAt || null,
+      updatedAt: new Date().toISOString(),
+    };
+
+    res.json(
+      buildPublicCredentialsStatus(memoryCredentials, {
+        d1Bound: false,
+        encryptionEnabled: Boolean((process.env.TOKEN_ENCRYPTION_KEY || '').trim()),
+        source: 'memory',
+        message:
+          'Credentials saved in server memory for this local preview session. Deploy on Cloudflare Pages with D1 bound to persist in the database.',
+      })
+    );
+  });
+
+  app.delete('/api/shopify/credentials', async (req: Request, res: Response) => {
+    const auth = await requireExpressAuth(req, res, 'shopify:credentials');
+    if (!auth) return;
+    memoryCredentials = null;
+    const envStoreUrl = normalizeStoreDomain(process.env.SHOPIFY_STORE_DOMAIN || '') || 'uratex-philippines.myshopify.com';
+    const envApiVersion = SAFE_API_VERSION_REGEX.test((process.env.SHOPIFY_API_VERSION || '').trim())
+      ? (process.env.SHOPIFY_API_VERSION || '').trim()
+      : '2025-01';
+    res.json(
+      buildPublicCredentialsStatus(
+        {
+          storeUrl: envStoreUrl,
+          apiVersion: envApiVersion,
+          clientId: '',
+          clientSecret: '',
+          accessToken: '',
+          tokenScope: '',
+          tokenExpiresIn: null,
+          tokenExpiresAt: null,
+          tokenGeneratedAt: null,
+          updatedAt: null,
+        },
+        {
+          d1Bound: false,
+          encryptionEnabled: Boolean((process.env.TOKEN_ENCRYPTION_KEY || '').trim()),
+          source: 'none',
+          message: 'Stored credentials and token cleared from local preview session.',
+        }
+      )
+    );
+  });
+
+  app.post('/api/shopify/credentials/token', async (req: Request, res: Response) => {
+    const auth = await requireExpressAuth(req, res, 'shopify:credentials');
+    if (!auth) return;
+    const storeUrl =
+      memoryCredentials?.storeUrl ||
+      normalizeStoreDomain(process.env.SHOPIFY_STORE_DOMAIN || '') ||
+      '';
+    const clientId = (memoryCredentials?.clientId || process.env.SHOPIFY_CLIENT_ID || '').trim();
+    const clientSecret = (memoryCredentials?.clientSecret || process.env.SHOPIFY_CLIENT_SECRET || '').trim();
+    const apiVersion =
+      memoryCredentials?.apiVersion ||
+      (SAFE_API_VERSION_REGEX.test((process.env.SHOPIFY_API_VERSION || '').trim())
+        ? (process.env.SHOPIFY_API_VERSION || '').trim()
+        : '2025-01');
+
+    if (!storeUrl || !clientId || !clientSecret) {
+      res.status(400).json({
+        error:
+          'No complete credentials found. Save store_url, client_id, and client_secret first before generating a token.',
+      });
+      return;
+    }
+
+    const tokenResult = await requestShopifyClientCredentialsToken({
+      storeUrl,
+      clientId,
+      clientSecret,
+    });
+
+    if (!tokenResult.ok) {
+      res.status(tokenResult.status).json({ error: tokenResult.error });
+      return;
+    }
+
+    const nowIso = new Date().toISOString();
+    memoryCredentials = {
+      storeUrl,
+      apiVersion,
+      clientId,
+      clientSecret,
+      accessToken: tokenResult.accessToken,
+      tokenScope: tokenResult.scope,
+      tokenExpiresIn: tokenResult.expiresIn,
+      tokenExpiresAt: tokenResult.expiresAt,
+      tokenGeneratedAt: nowIso,
+      updatedAt: nowIso,
+    };
+
+    res.json(
+      buildPublicCredentialsStatus(memoryCredentials, {
+        d1Bound: false,
+        encryptionEnabled: Boolean((process.env.TOKEN_ENCRYPTION_KEY || '').trim()),
+        source: 'memory',
+        message:
+          'Generated Shopify access token and stored in server memory (persists in Cloudflare D1 once deployed).',
+      })
+    );
+  });
+
+  app.get('/api/shopify/status', async (req: Request, res: Response) => {
+    const auth = await requireExpressAuth(req, res, 'workspace:read');
+    if (!auth) return;
+    const config = resolveExpressShopifyConfig();
     if (!config.hasToken) {
       res.json({
         configured: false,
@@ -41,6 +727,7 @@ function createApp() {
         mode: 'local-workspace',
         storeDomain: config.storeDomain,
         apiVersion: config.apiVersion,
+        webhookSecretConfigured: Boolean(config.webhookSecret),
         message:
           'SHOPIFY_ADMIN_ACCESS_TOKEN is not configured yet. Operating in persistent local workspace mode with full order management and sync-ready endpoints.',
       });
@@ -55,6 +742,7 @@ function createApp() {
         mode: 'error',
         storeDomain: config.storeDomain,
         apiVersion: config.apiVersion,
+        webhookSecretConfigured: Boolean(config.webhookSecret),
         message: result.error || 'Unable to verify Shopify Admin API connection.',
       });
       return;
@@ -67,6 +755,7 @@ function createApp() {
       mode: 'live',
       storeDomain: config.storeDomain,
       apiVersion: config.apiVersion,
+      webhookSecretConfigured: Boolean(config.webhookSecret),
       shopName: String(shopData.name || 'Uratex Philippines'),
       currency: String(shopData.currency || 'PHP'),
       timezone: String(shopData.iana_timezone || 'Asia/Manila'),
@@ -75,7 +764,9 @@ function createApp() {
   });
 
   app.get('/api/shopify/orders', async (req: Request, res: Response) => {
-    const config = getShopifyConfig(process.env);
+    const auth = await requireExpressAuth(req, res, 'workspace:read');
+    if (!auth) return;
+    const config = resolveExpressShopifyConfig();
     const search = typeof req.query.search === 'string' ? req.query.search.trim().slice(0, 100) : '';
     const statusParam = typeof req.query.status === 'string' ? req.query.status.trim().toLowerCase() : 'any';
     const limitParam = Math.min(Math.max(Number(req.query.limit) || 50, 1), 100);
@@ -120,8 +811,136 @@ function createApp() {
     });
   });
 
-  app.post('/api/shopify/sync', async (_req: Request, res: Response) => {
-    const config = getShopifyConfig(process.env);
+  app.get('/api/shopify/inventory', async (req: Request, res: Response) => {
+    const auth = await requireExpressAuth(req, res, 'workspace:read');
+    if (!auth) return;
+    const config = resolveExpressShopifyConfig();
+    if (!config.hasToken) {
+      res.json({
+        live: false,
+        storeDomain: config.storeDomain,
+        levels: [],
+        message: 'Live Shopify credentials not set. Using workspace inventory quantities.',
+      });
+      return;
+    }
+
+    const result = await shopifyRequest(config, '/products.json?limit=50');
+    if (!result.ok) {
+      res.status(502).json({ live: false, error: result.error || 'Failed to pull Shopify inventory.' });
+      return;
+    }
+
+    const products = (result.data as { products?: Array<Record<string, unknown>> })?.products || [];
+    const levels: Array<{ sku: string; onHand: number; title: string; variant: string; inventoryItemId: string }> = [];
+
+    for (const product of products) {
+      const variants = Array.isArray(product.variants) ? product.variants : [];
+      for (const v of variants) {
+        const variant = v as Record<string, unknown>;
+        const sku = String(variant.sku || '').trim();
+        if (!sku) continue;
+        levels.push({
+          sku,
+          onHand: Math.max(0, Number(variant.inventory_quantity || 0)),
+          title: String(product.title || 'Uratex Product'),
+          variant: String(variant.title || 'Standard'),
+          inventoryItemId: String(variant.inventory_item_id || ''),
+        });
+      }
+    }
+
+    res.json({
+      live: true,
+      storeDomain: config.storeDomain,
+      syncedAt: new Date().toISOString(),
+      levels,
+    });
+  });
+
+  app.post('/api/shopify/inventory', async (req: Request, res: Response) => {
+    const auth = await requireExpressAuth(req, res, 'inventory:manage');
+    if (!auth) return;
+    const config = resolveExpressShopifyConfig();
+    const body = (req.body && typeof req.body === 'object' ? req.body : {}) as {
+      sku?: unknown;
+      onHand?: unknown;
+      locationId?: unknown;
+    };
+
+    const sku = String(body.sku || '').trim();
+    const onHand = Number(body.onHand);
+    if (!SAFE_SKU_REGEX.test(sku) || !Number.isFinite(onHand) || onHand < 0) {
+      res.status(400).json({ error: 'Valid SKU and non-negative onHand quantity are required.' });
+      return;
+    }
+
+    if (!config.hasToken) {
+      res.json({
+        live: false,
+        pushed: true,
+        sku,
+        onHand: Math.round(onHand),
+        message: `Inventory count for ${sku} recorded (${Math.round(onHand)} units). Configure SHOPIFY_ADMIN_ACCESS_TOKEN for live push.`,
+      });
+      return;
+    }
+
+    let locationId = typeof body.locationId === 'string' ? body.locationId.trim() : '';
+    if (!locationId) {
+      const locRes = await shopifyRequest(config, '/locations.json');
+      const locations = (locRes.data as { locations?: Array<{ id?: number }> })?.locations || [];
+      if (locations[0]?.id) {
+        locationId = String(locations[0].id);
+      }
+    }
+
+    const prodRes = await shopifyRequest(config, '/products.json?limit=100');
+    const products = (prodRes.data as { products?: Array<Record<string, unknown>> })?.products || [];
+    let inventoryItemId = '';
+    for (const product of products) {
+      const variants = Array.isArray(product.variants) ? product.variants : [];
+      const match = variants.find(
+        (v) => String((v as Record<string, unknown>).sku || '').trim().toLowerCase() === sku.toLowerCase()
+      ) as Record<string, unknown> | undefined;
+      if (match?.inventory_item_id) {
+        inventoryItemId = String(match.inventory_item_id);
+        break;
+      }
+    }
+
+    if (!locationId || !inventoryItemId) {
+      res.status(404).json({ live: false, error: `SKU ${sku} or primary Shopify location not found.` });
+      return;
+    }
+
+    const setRes = await shopifyRequest(config, '/inventory_levels/set.json', {
+      method: 'POST',
+      body: JSON.stringify({
+        location_id: Number(locationId),
+        inventory_item_id: Number(inventoryItemId),
+        available: Math.round(onHand),
+      }),
+    });
+
+    if (!setRes.ok) {
+      res.status(502).json({ live: false, error: setRes.error || 'Failed to push stock to Shopify.' });
+      return;
+    }
+
+    res.json({
+      live: true,
+      pushed: true,
+      sku,
+      onHand: Math.round(onHand),
+      message: `Pushed ${Math.round(onHand)} units for ${sku} to Shopify.`,
+    });
+  });
+
+  app.post('/api/shopify/sync', async (req: Request, res: Response) => {
+    const auth = await requireExpressAuth(req, res, 'shopify:sync');
+    if (!auth) return;
+    const config = resolveExpressShopifyConfig();
     if (!config.hasToken) {
       res.json({
         live: false,
@@ -163,7 +982,9 @@ function createApp() {
   });
 
   app.patch('/api/shopify/orders/:orderId', async (req: Request, res: Response) => {
-    const config = getShopifyConfig(process.env);
+    const auth = await requireExpressAuth(req, res, 'orders:edit');
+    if (!auth) return;
+    const config = resolveExpressShopifyConfig();
     const orderId = String(req.params.orderId || '').trim();
     if (!SAFE_ORDER_ID_REGEX.test(orderId)) {
       res.status(400).json({ error: 'Invalid order ID format.' });
@@ -201,7 +1022,9 @@ function createApp() {
   });
 
   app.post('/api/shopify/orders/:orderId/cancel', async (req: Request, res: Response) => {
-    const config = getShopifyConfig(process.env);
+    const auth = await requireExpressAuth(req, res, 'orders:cancel');
+    if (!auth) return;
+    const config = resolveExpressShopifyConfig();
     const orderId = String(req.params.orderId || '').trim();
     if (!SAFE_ORDER_ID_REGEX.test(orderId)) {
       res.status(400).json({ error: 'Invalid order ID format.' });
@@ -243,6 +1066,143 @@ function createApp() {
       reason,
       restock,
       message: 'Order cancelled in Shopify Admin API.',
+    });
+  });
+
+  app.post('/api/shopify/orders/:orderId/refund', async (req: Request, res: Response) => {
+    const auth = await requireExpressAuth(req, res, 'orders:refund');
+    if (!auth) return;
+    const config = resolveExpressShopifyConfig();
+    const orderId = String(req.params.orderId || '').trim();
+    if (!SAFE_ORDER_ID_REGEX.test(orderId)) {
+      res.status(400).json({ error: 'Invalid order ID format.' });
+      return;
+    }
+
+    const refund = sanitizeRefundBody(req.body);
+    if (refund.amountPhp <= 0) {
+      res.status(400).json({ error: 'Refund amount must be greater than zero.' });
+      return;
+    }
+
+    if (!config.hasToken) {
+      res.json({
+        live: false,
+        refunded: true,
+        orderId,
+        amountPhp: refund.amountPhp,
+        reason: refund.reason,
+        restock: refund.restock,
+        message: `Refund of ₱${refund.amountPhp.toLocaleString('en-PH')} recorded in workspace.`,
+      });
+      return;
+    }
+
+    const result = await shopifyRequest(config, `/orders/${encodeURIComponent(orderId)}/refunds.json`, {
+      method: 'POST',
+      body: JSON.stringify({
+        refund: {
+          currency: 'PHP',
+          notify: refund.notifyCustomer,
+          note: refund.reason,
+          shipping: { full_refund: false, amount: 0 },
+          transactions: [
+            {
+              kind: 'refund',
+              amount: refund.amountPhp.toFixed(2),
+              currency: 'PHP',
+            },
+          ],
+        },
+      }),
+    });
+
+    if (!result.ok) {
+      res.status(502).json({ live: false, error: result.error || 'Shopify refund request failed.' });
+      return;
+    }
+
+    res.json({
+      live: true,
+      refunded: true,
+      orderId,
+      amountPhp: refund.amountPhp,
+      reason: refund.reason,
+      restock: refund.restock,
+      message: `Refund of ₱${refund.amountPhp.toLocaleString('en-PH')} processed on Shopify.`,
+    });
+  });
+
+  app.post('/api/shopify/orders/:orderId/fulfill', async (req: Request, res: Response) => {
+    const auth = await requireExpressAuth(req, res, 'orders:fulfill');
+    if (!auth) return;
+    const config = resolveExpressShopifyConfig();
+    const orderId = String(req.params.orderId || '').trim();
+    if (!SAFE_ORDER_ID_REGEX.test(orderId)) {
+      res.status(400).json({ error: 'Invalid order ID format.' });
+      return;
+    }
+
+    const fulfillment = sanitizeFulfillmentBody(req.body);
+    if (!fulfillment.trackingNumber) {
+      res.status(400).json({ error: 'Tracking number is required to create a fulfillment.' });
+      return;
+    }
+
+    if (!config.hasToken) {
+      res.json({
+        live: false,
+        fulfilled: true,
+        orderId,
+        ...fulfillment,
+        message: `Fulfillment ${fulfillment.trackingNumber} recorded in workspace.`,
+      });
+      return;
+    }
+
+    const foRes = await shopifyRequest(
+      config,
+      `/orders/${encodeURIComponent(orderId)}/fulfillment_orders.json`
+    );
+    const fulfillmentOrders =
+      (foRes.data as { fulfillment_orders?: Array<{ id?: number; status?: string }> })?.fulfillment_orders ||
+      [];
+    const openFo = fulfillmentOrders.find((f) => f.status === 'open' || f.status === 'in_progress');
+
+    if (!openFo?.id) {
+      res.status(409).json({
+        live: false,
+        error: 'No open Shopify fulfillment order found for this order.',
+      });
+      return;
+    }
+
+    const createRes = await shopifyRequest(config, '/fulfillments.json', {
+      method: 'POST',
+      body: JSON.stringify({
+        fulfillment: {
+          line_items_by_fulfillment_order: [{ fulfillment_order_id: openFo.id }],
+          tracking_info: {
+            company: fulfillment.courier,
+            number: fulfillment.trackingNumber,
+            url: fulfillment.trackingUrl || undefined,
+          },
+          notify_customer: fulfillment.notifyCustomer,
+        },
+      }),
+    });
+
+    if (!createRes.ok) {
+      res.status(502).json({ live: false, error: createRes.error || 'Failed to create Shopify fulfillment.' });
+      return;
+    }
+
+    res.json({
+      live: true,
+      fulfilled: true,
+      orderId,
+      ...fulfillment,
+      message: `Fulfillment created on Shopify with tracking ${fulfillment.trackingNumber}.`,
     });
   });
 

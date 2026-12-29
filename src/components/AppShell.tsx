@@ -1,29 +1,40 @@
-import { ReactNode, useState } from 'react';
+import { ReactNode, useEffect, useState } from 'react';
 import {
   BarChart3,
   Boxes,
+  KeyRound,
   LayoutDashboard,
+  LogOut,
   Menu,
   MessageSquareText,
   PackageSearch,
+  RotateCcw,
   Settings,
   ShoppingBag,
+  UserCog,
+  Users,
   X,
 } from 'lucide-react';
 import { IMAGES, STORE_DOMAIN } from '../data/seedData';
-import { PortalView, ShopifyStatusResponse } from '../types/portal';
+import { AuthUser, PortalView, ShopifyStatusResponse } from '../types/portal';
+import { canAccessView, hasPermission, ROLE_LABELS } from '../utils/rbac';
 
 interface AppShellProps {
   activeView: PortalView;
   onNavigate: (view: PortalView) => void;
   openOrdersCount: number;
   openInquiriesCount: number;
+  openRmaCount: number;
   lowStockCount: number;
+  d1Bound: boolean;
   shopifyStatus: ShopifyStatusResponse | null;
   toastMessage: string | null;
   onDismissToast: () => void;
-  headerActionLabel: string;
+  headerActionLabel: string | null;
   onHeaderAction: () => void;
+  currentUser: AuthUser;
+  onLogout: () => void;
+  onOpenChangePassword: () => void;
   children: ReactNode;
 }
 
@@ -32,9 +43,12 @@ const NAV_ITEMS: Array<{ id: PortalView; label: string; icon: typeof LayoutDashb
   { id: 'orders', label: 'Orders', icon: ShoppingBag },
   { id: 'tracking', label: 'Tracking', icon: PackageSearch },
   { id: 'inquiries', label: 'Inquiries', icon: MessageSquareText },
+  { id: 'rma', label: 'Returns & RMA', icon: RotateCcw },
+  { id: 'customers', label: 'Customers', icon: Users },
   { id: 'inventory', label: 'Inventory', icon: Boxes },
   { id: 'analytics', label: 'Analytics', icon: BarChart3 },
-  { id: 'settings', label: 'Shopify Sync', icon: Settings },
+  { id: 'users', label: 'Users', icon: UserCog },
+  { id: 'settings', label: 'Settings', icon: Settings },
 ];
 
 const VIEW_TITLES: Record<PortalView, { title: string; subtitle: string }> = {
@@ -44,7 +58,7 @@ const VIEW_TITLES: Record<PortalView, { title: string; subtitle: string }> = {
   },
   orders: {
     title: 'Order management',
-    subtitle: 'Search, modify, fulfill, or cancel Shopify orders',
+    subtitle: 'Search, bulk-dispatch, fulfill, refund, or cancel Shopify orders',
   },
   tracking: {
     title: 'Delivery tracking',
@@ -52,19 +66,31 @@ const VIEW_TITLES: Record<PortalView, { title: string; subtitle: string }> = {
   },
   inquiries: {
     title: 'Customer inquiries',
-    subtitle: 'Ticket queue, SLA tracking, and order-linked replies',
+    subtitle: 'Ticket queue, live SLA breach timers, and auto-escalation',
+  },
+  rma: {
+    title: 'Returns & warranty RMA',
+    subtitle: 'Track returns, size exchanges, transit defects, and 10-year warranty claims',
+  },
+  customers: {
+    title: 'Customer directory',
+    subtitle: 'Lifetime value, order history, repeat-issue flags, and support notes',
   },
   inventory: {
-    title: 'Inventory control',
-    subtitle: 'Live stock counts and hub adjustment history',
+    title: 'Inventory & auditing',
+    subtitle: 'Shopify stock levels, multi-hub transfers, and physical cycle count audits',
   },
   analytics: {
     title: 'Performance analytics',
-    subtitle: 'Resolution time, order volume, and Uratex stock insights',
+    subtitle: 'Courier SLA, SKU reorder forecast, channel breakdowns, and shift summary',
+  },
+  users: {
+    title: 'User management',
+    subtitle: 'Manage portal accounts, RBAC roles, and access permissions',
   },
   settings: {
-    title: 'Shopify sync & settings',
-    subtitle: 'Store integration, response templates, and workspace preferences',
+    title: 'Settings & Shopify token',
+    subtitle: 'Store credentials, access token generator, Cloudflare D1, webhooks, and templates',
   },
 };
 
@@ -73,19 +99,29 @@ export function AppShell({
   onNavigate,
   openOrdersCount,
   openInquiriesCount,
+  openRmaCount,
   lowStockCount,
+  d1Bound,
   shopifyStatus,
   toastMessage,
   onDismissToast,
   headerActionLabel,
   onHeaderAction,
+  currentUser,
+  onLogout,
+  onOpenChangePassword,
   children,
 }: AppShellProps) {
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
 
+  useEffect(() => {
+    window.scrollTo({ top: 0, behavior: 'auto' });
+  }, [activeView]);
+
   const countForNav = (id: PortalView) => {
     if (id === 'orders') return openOrdersCount;
     if (id === 'inquiries') return openInquiriesCount;
+    if (id === 'rma') return openRmaCount;
     if (id === 'inventory') return lowStockCount;
     return null;
   };
@@ -118,7 +154,7 @@ export function AppShell({
 
       {/* Navigation */}
       <nav aria-label="Portal sections" className="flex-1 px-3 py-4 space-y-1 overflow-y-auto">
-        {NAV_ITEMS.map((item) => {
+        {NAV_ITEMS.filter((item) => canAccessView(currentUser.role, item.id)).map((item) => {
           const Icon = item.icon;
           const active = activeView === item.id;
           const badgeCount = countForNav(item.id);
@@ -155,19 +191,55 @@ export function AppShell({
       <div className="p-4 border-t border-slate-200 space-y-3 shrink-0">
         <div className="text-xs text-slate-500 space-y-0.5">
           <p className="font-medium text-slate-700 truncate">{STORE_DOMAIN}</p>
-          <p>{shopifyStatus?.connected ? 'Shopify live sync active' : 'Local workspace mode'}</p>
+          <p>{d1Bound ? 'Cloudflare D1 synced' : 'Local workspace mode'}</p>
+          {shopifyStatus?.connected && <p className="text-emerald-700">Shopify live sync active</p>}
         </div>
         <div className="flex items-center gap-2.5 pt-2 border-t border-slate-100">
-          <img
-            src={IMAGES.managerAvatar}
-            alt="Jenor Ricafort"
-            referrerPolicy="no-referrer"
-            className="w-8 h-8 rounded-full object-cover border border-slate-200 shrink-0"
-          />
-          <div className="min-w-0">
-            <p className="text-xs font-semibold text-slate-900 truncate">Jenor Ricafort</p>
-            <p className="text-[11px] text-slate-500 truncate">Customer Service Lead</p>
+          {currentUser.email.toLowerCase() === 'jenor.ricafort@uratex.com.ph' ? (
+            <img
+              src={IMAGES.managerAvatar}
+              alt={currentUser.fullName}
+              referrerPolicy="no-referrer"
+              className="w-8 h-8 rounded-full object-cover border border-slate-200 shrink-0"
+            />
+          ) : (
+            <div className="w-8 h-8 rounded-full bg-[#0B3B8C]/10 text-[#0B3B8C] flex items-center justify-center text-xs font-bold shrink-0">
+              {currentUser.fullName
+                .split(/\s+/)
+                .slice(0, 2)
+                .map((p) => p[0] || '')
+                .join('')
+                .toUpperCase() || 'U'}
+            </div>
+          )}
+          <div className="min-w-0 flex-1">
+            <p className="text-xs font-semibold text-slate-900 truncate">{currentUser.fullName}</p>
+            <p className="text-[11px] text-slate-500 truncate">{ROLE_LABELS[currentUser.role]}</p>
           </div>
+        </div>
+        <div className="flex items-center gap-1.5 pt-1">
+          <button
+            type="button"
+            onClick={() => {
+              onOpenChangePassword();
+              setMobileMenuOpen(false);
+            }}
+            className="flex-1 inline-flex items-center justify-center gap-1.5 px-2 py-1.5 text-[11px] font-medium text-slate-600 hover:text-slate-900 hover:bg-slate-100 rounded-lg transition-colors"
+          >
+            <KeyRound className="w-3.5 h-3.5" />
+            Password
+          </button>
+          <button
+            type="button"
+            onClick={() => {
+              setMobileMenuOpen(false);
+              onLogout();
+            }}
+            className="flex-1 inline-flex items-center justify-center gap-1.5 px-2 py-1.5 text-[11px] font-medium text-rose-700 hover:bg-rose-50 rounded-lg transition-colors"
+          >
+            <LogOut className="w-3.5 h-3.5" />
+            Sign out
+          </button>
         </div>
       </div>
     </div>
@@ -217,13 +289,20 @@ export function AppShell({
             </div>
           </div>
 
-          <button
-            type="button"
-            onClick={onHeaderAction}
-            className="px-3.5 py-2 text-xs font-medium text-white bg-[#0B3B8C] hover:bg-[#082B66] rounded-lg transition-colors whitespace-nowrap shrink-0"
-          >
-            {headerActionLabel}
-          </button>
+          {headerActionLabel && (
+            <button
+              type="button"
+              onClick={onHeaderAction}
+              className="px-3.5 py-2 text-xs font-medium text-white bg-[#0B3B8C] hover:bg-[#082B66] rounded-lg transition-colors whitespace-nowrap shrink-0"
+            >
+              {headerActionLabel}
+            </button>
+          )}
+          {!headerActionLabel && !hasPermission(currentUser.role, 'workspace:write') && (
+            <span className="text-xs font-medium text-slate-500 whitespace-nowrap shrink-0">
+              Read-only access
+            </span>
+          )}
         </header>
 
         <main className="flex-1 p-4 sm:p-6 max-w-[1440px] w-full mx-auto">

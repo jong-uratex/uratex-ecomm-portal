@@ -1,4 +1,12 @@
-import { InquiryPriority, InquiryStatus, OrderStatus, StockHealth } from '../types/portal';
+import {
+  InquiryPriority,
+  InquiryStatus,
+  OrderStatus,
+  RmaStatus,
+  SlaState,
+  StockHealth,
+  TransferStatus,
+} from '../types/portal';
 
 // Clean unboxed semantic typography (no pill enclosures or pulsing dots)
 export function OrderStatusLabel({ status }: { status: OrderStatus }) {
@@ -31,6 +39,42 @@ export function PriorityLabel({ priority }: { priority: InquiryPriority }) {
     Low: 'text-slate-500 font-medium',
   };
   return <span className={`text-xs whitespace-nowrap ${tone[priority]}`}>{priority}</span>;
+}
+
+export function SlaStateLabel({ state, text }: { state: SlaState; text: string }) {
+  const tone: Record<SlaState, string> = {
+    'On Track': 'text-emerald-700',
+    'At Risk': 'text-amber-700',
+    Breached: 'text-rose-700',
+    Resolved: 'text-slate-400',
+  };
+  return (
+    <span className={`text-xs font-semibold whitespace-nowrap tabular-nums ${tone[state]}`}>
+      {state === 'Resolved' ? 'Closed' : `${state} · ${text}`}
+    </span>
+  );
+}
+
+export function RmaStatusLabel({ status }: { status: RmaStatus }) {
+  const tone: Record<RmaStatus, string> = {
+    Requested: 'text-amber-700',
+    Inspection: 'text-sky-700',
+    Approved: 'text-[#0B3B8C]',
+    'Replacement Dispatched': 'text-indigo-700',
+    Completed: 'text-emerald-700',
+    Denied: 'text-rose-700',
+  };
+  return <span className={`text-xs font-semibold whitespace-nowrap ${tone[status]}`}>{status}</span>;
+}
+
+export function TransferStatusLabel({ status }: { status: TransferStatus }) {
+  const tone: Record<TransferStatus, string> = {
+    Requested: 'text-amber-700',
+    'In Transit': 'text-sky-700',
+    Received: 'text-emerald-700',
+    Cancelled: 'text-rose-700',
+  };
+  return <span className={`text-xs font-semibold whitespace-nowrap ${tone[status]}`}>{status}</span>;
 }
 
 export function StockHealthLabel({ health }: { health: StockHealth }) {

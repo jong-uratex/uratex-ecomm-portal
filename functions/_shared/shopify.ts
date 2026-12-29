@@ -1,7 +1,56 @@
+export interface D1PreparedStatement {
+  bind(...values: unknown[]): D1PreparedStatement;
+  first<T = Record<string, unknown>>(colName?: string): Promise<T | null>;
+  all<T = Record<string, unknown>>(): Promise<{ results?: T[] }>;
+  run(): Promise<{ success: boolean }>;
+}
+
+export interface D1Database {
+  prepare(query: string): D1PreparedStatement;
+}
+
 export interface ShopifyEnv {
   SHOPIFY_STORE_DOMAIN?: string;
+  SHOPIFY_CLIENT_ID?: string;
+  SHOPIFY_CLIENT_SECRET?: string;
   SHOPIFY_ADMIN_ACCESS_TOKEN?: string;
   SHOPIFY_API_VERSION?: string;
+  SHOPIFY_WEBHOOK_SECRET?: string;
+  TOKEN_ENCRYPTION_KEY?: string;
+  DB?: D1Database;
+}
+
+export interface StoredShopifyCredentials {
+  storeUrl: string;
+  apiVersion: string;
+  clientId: string;
+  clientSecret: string;
+  accessToken: string;
+  tokenScope: string;
+  tokenExpiresIn: number | null;
+  tokenExpiresAt: string | null;
+  tokenGeneratedAt: string | null;
+  updatedAt: string | null;
+}
+
+export interface PublicShopifyCredentialsStatus {
+  d1Bound: boolean;
+  encryptionEnabled: boolean;
+  source: 'd1' | 'env' | 'memory' | 'none';
+  storeUrl: string;
+  apiVersion: string;
+  clientId: string;
+  hasClientSecret: boolean;
+  clientSecretLast4: string;
+  hasAccessToken: boolean;
+  tokenPrefix: string;
+  tokenLast4: string;
+  tokenScope: string;
+  tokenExpiresIn: number | null;
+  tokenExpiresAt: string | null;
+  tokenGeneratedAt: string | null;
+  updatedAt: string | null;
+  message?: string;
 }
 
 export interface CfPagesContext<E = ShopifyEnv> {
@@ -15,6 +64,7 @@ export interface ShopifyConfig {
   apiVersion: string;
   hasToken: boolean;
   accessToken: string;
+  webhookSecret: string;
 }
 
 const DEFAULT_STORE_DOMAIN = 'uratex-philippines.myshopify.com';
@@ -23,26 +73,344 @@ const DEFAULT_API_VERSION = '2025-01';
 
 export const SAFE_API_VERSION_REGEX = /^\d{4}-\d{2}$/;
 export const SAFE_ORDER_ID_REGEX = /^[a-zA-Z0-9_-]{1,64}$/;
+export const SAFE_SKU_REGEX = /^[a-zA-Z0-9._-]{1,64}$/;
 export const SAFE_HOST_REGEX = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.myshopify\.com$/;
 
+export const CREDENTIALS_ROW_ID = 'primary';
+
+export function normalizeStoreDomain(raw: string): string | null {
+  const trimmed = raw.trim().toLowerCase();
+  if (!trimmed) return null;
+
+  let candidate = trimmed;
+  if (candidate.startsWith('https://') || candidate.startsWith('http://')) {
+    try {
+      const parsed = new URL(candidate);
+      if (parsed.protocol !== 'https:' || parsed.username || parsed.password || parsed.port) {
+        return null;
+      }
+      candidate = parsed.hostname.toLowerCase();
+    } catch {
+      return null;
+    }
+  } else {
+    // Reject paths, queries, fragments, ports, or userinfo in bare host input
+    if (/[/?#@:\s]/.test(candidate)) {
+      return null;
+    }
+  }
+
+  if (!SAFE_HOST_REGEX.test(candidate) || !candidate.endsWith(ALLOWED_DOMAIN_SUFFIX)) {
+    return null;
+  }
+  return candidate;
+}
+
 export function getShopifyConfig(env: ShopifyEnv): ShopifyConfig {
-  const rawDomain = (env.SHOPIFY_STORE_DOMAIN || DEFAULT_STORE_DOMAIN).trim().toLowerCase();
-  const storeDomain =
-    SAFE_HOST_REGEX.test(rawDomain) && rawDomain.endsWith(ALLOWED_DOMAIN_SUFFIX)
-      ? rawDomain
-      : DEFAULT_STORE_DOMAIN;
+  const normalizedDomain = normalizeStoreDomain(env.SHOPIFY_STORE_DOMAIN || '');
+  const storeDomain = normalizedDomain || DEFAULT_STORE_DOMAIN;
 
   const rawVersion = (env.SHOPIFY_API_VERSION || DEFAULT_API_VERSION).trim();
   const apiVersion = SAFE_API_VERSION_REGEX.test(rawVersion) ? rawVersion : DEFAULT_API_VERSION;
 
   const accessToken = (env.SHOPIFY_ADMIN_ACCESS_TOKEN || '').trim();
+  const webhookSecret = (env.SHOPIFY_WEBHOOK_SECRET || '').trim();
 
   return {
     storeDomain,
     apiVersion,
     hasToken: accessToken.length > 0,
     accessToken,
+    webhookSecret,
   };
+}
+
+function bytesToBase64(bytes: Uint8Array): string {
+  let binary = '';
+  for (let i = 0; i < bytes.length; i += 1) {
+    binary += String.fromCharCode(bytes[i]);
+  }
+  return btoa(binary);
+}
+
+function base64ToBytes(b64: string): Uint8Array {
+  const binary = atob(b64);
+  const bytes = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i += 1) {
+    bytes[i] = binary.charCodeAt(i);
+  }
+  return bytes;
+}
+
+async function deriveAesKey(rawKey: string): Promise<CryptoKey> {
+  const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(rawKey));
+  return crypto.subtle.importKey('raw', digest, { name: 'AES-GCM' }, false, ['encrypt', 'decrypt']);
+}
+
+const ENC_PREFIX = 'enc:v1:';
+
+export async function encryptSecretValue(plaintext: string, rawKey?: string): Promise<string> {
+  if (!plaintext) return '';
+  const keyStr = (rawKey || '').trim();
+  if (!keyStr) return plaintext;
+
+  const key = await deriveAesKey(keyStr);
+  const iv = crypto.getRandomValues(new Uint8Array(12));
+  const cipherBuffer = await crypto.subtle.encrypt(
+    { name: 'AES-GCM', iv },
+    key,
+    new TextEncoder().encode(plaintext)
+  );
+  return `${ENC_PREFIX}${bytesToBase64(iv)}:${bytesToBase64(new Uint8Array(cipherBuffer))}`;
+}
+
+export async function decryptSecretValue(stored: string, rawKey?: string): Promise<string> {
+  if (!stored) return '';
+  if (!stored.startsWith(ENC_PREFIX)) return stored;
+  const keyStr = (rawKey || '').trim();
+  if (!keyStr) {
+    throw new Error('TOKEN_ENCRYPTION_KEY is required to decrypt stored Shopify credentials.');
+  }
+  const remainder = stored.slice(ENC_PREFIX.length);
+  const sepIdx = remainder.indexOf(':');
+  if (sepIdx <= 0) {
+    throw new Error('Stored credential ciphertext is malformed.');
+  }
+  const iv = base64ToBytes(remainder.slice(0, sepIdx));
+  const ciphertext = base64ToBytes(remainder.slice(sepIdx + 1));
+  const key = await deriveAesKey(keyStr);
+  const plainBuffer = await crypto.subtle.decrypt(
+    { name: 'AES-GCM', iv: iv as BufferSource },
+    key,
+    ciphertext as BufferSource
+  );
+  return new TextDecoder().decode(plainBuffer);
+}
+
+export function buildPublicCredentialsStatus(
+  creds: StoredShopifyCredentials,
+  meta: { d1Bound: boolean; encryptionEnabled: boolean; source: 'd1' | 'env' | 'memory' | 'none'; message?: string }
+): PublicShopifyCredentialsStatus {
+  const secret = creds.clientSecret || '';
+  const token = creds.accessToken || '';
+  return {
+    d1Bound: meta.d1Bound,
+    encryptionEnabled: meta.encryptionEnabled,
+    source: meta.source,
+    storeUrl: creds.storeUrl || DEFAULT_STORE_DOMAIN,
+    apiVersion: SAFE_API_VERSION_REGEX.test(creds.apiVersion) ? creds.apiVersion : DEFAULT_API_VERSION,
+    clientId: creds.clientId || '',
+    hasClientSecret: secret.length > 0,
+    clientSecretLast4: secret.length >= 4 ? secret.slice(-4) : secret.length > 0 ? '****' : '',
+    hasAccessToken: token.length > 0,
+    tokenPrefix: token.length > 0 ? token.slice(0, 6) : '',
+    tokenLast4: token.length >= 4 ? token.slice(-4) : '',
+    tokenScope: creds.tokenScope || '',
+    tokenExpiresIn: typeof creds.tokenExpiresIn === 'number' ? creds.tokenExpiresIn : null,
+    tokenExpiresAt: creds.tokenExpiresAt || null,
+    tokenGeneratedAt: creds.tokenGeneratedAt || null,
+    updatedAt: creds.updatedAt || null,
+    message: meta.message,
+  };
+}
+
+interface RawCredentialsRow {
+  store_url: string;
+  api_version: string;
+  client_id: string;
+  client_secret: string;
+  access_token: string;
+  token_scope: string;
+  token_expires_in: number | null;
+  token_expires_at: string | null;
+  token_generated_at: string | null;
+  updated_at: string;
+}
+
+export async function readCredentialsFromD1(env: ShopifyEnv): Promise<StoredShopifyCredentials | null> {
+  if (!env.DB) return null;
+  const row = await env.DB.prepare(
+    `SELECT store_url, api_version, client_id, client_secret, access_token,
+            token_scope, token_expires_in, token_expires_at, token_generated_at, updated_at
+     FROM shopify_credentials
+     WHERE id = ?`
+  )
+    .bind(CREDENTIALS_ROW_ID)
+    .first<RawCredentialsRow>();
+
+  if (!row) return null;
+
+  const clientSecret = await decryptSecretValue(row.client_secret || '', env.TOKEN_ENCRYPTION_KEY);
+  const accessToken = await decryptSecretValue(row.access_token || '', env.TOKEN_ENCRYPTION_KEY);
+
+  return {
+    storeUrl: normalizeStoreDomain(row.store_url || '') || DEFAULT_STORE_DOMAIN,
+    apiVersion: SAFE_API_VERSION_REGEX.test(row.api_version || '') ? row.api_version : DEFAULT_API_VERSION,
+    clientId: (row.client_id || '').trim(),
+    clientSecret,
+    accessToken,
+    tokenScope: row.token_scope || '',
+    tokenExpiresIn: typeof row.token_expires_in === 'number' ? row.token_expires_in : null,
+    tokenExpiresAt: row.token_expires_at || null,
+    tokenGeneratedAt: row.token_generated_at || null,
+    updatedAt: row.updated_at || null,
+  };
+}
+
+export async function saveCredentialsToD1(
+  env: ShopifyEnv,
+  creds: StoredShopifyCredentials
+): Promise<void> {
+  if (!env.DB) {
+    throw new Error('Cloudflare D1 binding (DB) is not configured.');
+  }
+  const encryptedSecret = await encryptSecretValue(creds.clientSecret, env.TOKEN_ENCRYPTION_KEY);
+  const encryptedToken = await encryptSecretValue(creds.accessToken, env.TOKEN_ENCRYPTION_KEY);
+  const updatedAt = creds.updatedAt || new Date().toISOString();
+
+  await env.DB.prepare(
+    `INSERT INTO shopify_credentials (
+      id, store_url, api_version, client_id, client_secret, access_token,
+      token_scope, token_expires_in, token_expires_at, token_generated_at, updated_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    ON CONFLICT(id) DO UPDATE SET
+      store_url = excluded.store_url,
+      api_version = excluded.api_version,
+      client_id = excluded.client_id,
+      client_secret = excluded.client_secret,
+      access_token = excluded.access_token,
+      token_scope = excluded.token_scope,
+      token_expires_in = excluded.token_expires_in,
+      token_expires_at = excluded.token_expires_at,
+      token_generated_at = excluded.token_generated_at,
+      updated_at = excluded.updated_at`
+  )
+    .bind(
+      CREDENTIALS_ROW_ID,
+      creds.storeUrl,
+      creds.apiVersion,
+      creds.clientId,
+      encryptedSecret,
+      encryptedToken,
+      creds.tokenScope || '',
+      creds.tokenExpiresIn,
+      creds.tokenExpiresAt,
+      creds.tokenGeneratedAt,
+      updatedAt
+    )
+    .run();
+}
+
+export async function resolveShopifyConfig(env: ShopifyEnv): Promise<ShopifyConfig> {
+  const base = getShopifyConfig(env);
+  try {
+    const dbCreds = await readCredentialsFromD1(env);
+    if (dbCreds) {
+      const token = dbCreds.accessToken.trim() || base.accessToken;
+      return {
+        storeDomain: dbCreds.storeUrl || base.storeDomain,
+        apiVersion: dbCreds.apiVersion || base.apiVersion,
+        hasToken: token.length > 0,
+        accessToken: token,
+        webhookSecret: base.webhookSecret,
+      };
+    }
+  } catch {
+    // Fall back safely to env config if DB table not migrated or key missing
+  }
+  return base;
+}
+
+export async function requestShopifyClientCredentialsToken(params: {
+  storeUrl: string;
+  clientId: string;
+  clientSecret: string;
+}): Promise<
+  | { ok: true; accessToken: string; scope: string; expiresIn: number | null; expiresAt: string | null }
+  | { ok: false; status: number; error: string }
+> {
+  const safeDomain = normalizeStoreDomain(params.storeUrl);
+  if (!safeDomain) {
+    return {
+      ok: false,
+      status: 400,
+      error: 'Store URL must be a valid *.myshopify.com domain.',
+    };
+  }
+  const clientId = params.clientId.trim();
+  const clientSecret = params.clientSecret.trim();
+  if (!clientId || !clientSecret) {
+    return {
+      ok: false,
+      status: 400,
+      error: 'Stored client_id and client_secret are both required to generate a token.',
+    };
+  }
+
+  const tokenUrl = new URL(`https://${safeDomain}/admin/oauth/access_token`);
+  const controller = new AbortController();
+  const timeoutId = setTimeout(() => controller.abort(), 12000);
+
+  try {
+    const form = new URLSearchParams({
+      grant_type: 'client_credentials',
+      client_id: clientId,
+      client_secret: clientSecret,
+    });
+
+    const response = await fetch(tokenUrl.toString(), {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/x-www-form-urlencoded',
+        Accept: 'application/json',
+      },
+      body: form.toString(),
+      signal: controller.signal,
+    });
+
+    const text = await response.text();
+    let parsed: Record<string, unknown> = {};
+    try {
+      parsed = text ? (JSON.parse(text) as Record<string, unknown>) : {};
+    } catch {
+      parsed = {};
+    }
+
+    if (!response.ok) {
+      const errDesc = String(parsed.error_description || parsed.error || '').trim().slice(0, 180);
+      return {
+        ok: false,
+        status: response.status >= 400 && response.status < 500 ? response.status : 502,
+        error: errDesc
+          ? `Shopify rejected token request (HTTP ${response.status}): ${errDesc}`
+          : `Shopify rejected token request (HTTP ${response.status}). Verify store_url, client_id, and client_secret.`,
+      };
+    }
+
+    const accessToken = typeof parsed.access_token === 'string' ? parsed.access_token.trim() : '';
+    if (!accessToken) {
+      return {
+        ok: false,
+        status: 502,
+        error: 'Shopify response did not include an access_token field.',
+      };
+    }
+
+    const scope = typeof parsed.scope === 'string' ? parsed.scope.trim() : '';
+    const rawExpires = Number(parsed.expires_in);
+    const expiresIn = Number.isFinite(rawExpires) && rawExpires > 0 ? Math.round(rawExpires) : null;
+    const expiresAt = expiresIn ? new Date(Date.now() + expiresIn * 1000).toISOString() : null;
+
+    return { ok: true, accessToken, scope, expiresIn, expiresAt };
+  } catch (err) {
+    return {
+      ok: false,
+      status: 502,
+      error: err instanceof Error ? err.message : 'Unable to reach Shopify token endpoint.',
+    };
+  } finally {
+    clearTimeout(timeoutId);
+  }
 }
 
 export function buildShopifyUrl(config: ShopifyConfig, resourcePath: string): URL {
@@ -51,6 +419,20 @@ export function buildShopifyUrl(config: ShopifyConfig, resourcePath: string): UR
   }
   const cleanPath = resourcePath.startsWith('/') ? resourcePath : `/${resourcePath}`;
   return new URL(`https://${config.storeDomain}/admin/api/${config.apiVersion}${cleanPath}`);
+}
+
+export function validateSafeHttpsUrl(rawUrl: string): string {
+  const trimmed = rawUrl.trim();
+  if (!trimmed) return '';
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol === 'https:') {
+      return parsed.toString();
+    }
+    return '';
+  } catch {
+    return '';
+  }
 }
 
 export async function shopifyRequest(
@@ -99,6 +481,47 @@ export async function shopifyRequest(
   }
 }
 
+/**
+ * Constant-time Shopify HMAC-SHA256 webhook verification using standard Web Crypto API.
+ * Compatible with Cloudflare Workers / Pages Functions and Node 22+.
+ */
+export async function verifyShopifyHmac(
+  rawBody: string,
+  providedBase64Hmac: string,
+  secret: string
+): Promise<boolean> {
+  if (!secret || !providedBase64Hmac) return false;
+  try {
+    const encoder = new TextEncoder();
+    const key = await crypto.subtle.importKey(
+      'raw',
+      encoder.encode(secret),
+      { name: 'HMAC', hash: 'SHA-256' },
+      false,
+      ['sign']
+    );
+    const sigBuffer = await crypto.subtle.sign('HMAC', key, encoder.encode(rawBody));
+    const sigBytes = new Uint8Array(sigBuffer);
+    let binary = '';
+    for (let i = 0; i < sigBytes.length; i += 1) {
+      binary += String.fromCharCode(sigBytes[i]);
+    }
+    const computedBase64 = btoa(binary);
+
+    if (computedBase64.length !== providedBase64Hmac.trim().length) {
+      return false;
+    }
+    let mismatch = 0;
+    const expected = providedBase64Hmac.trim();
+    for (let i = 0; i < computedBase64.length; i += 1) {
+      mismatch |= computedBase64.charCodeAt(i) ^ expected.charCodeAt(i);
+    }
+    return mismatch === 0;
+  } catch {
+    return false;
+  }
+}
+
 export function normalizeShopifyOrder(raw: Record<string, unknown>) {
   const customer = (raw.customer as Record<string, unknown> | undefined) || {};
   const shipping = (raw.shipping_address as Record<string, unknown> | undefined) || {};
@@ -144,6 +567,8 @@ export function normalizeShopifyOrder(raw: Record<string, unknown>) {
     customerPhone: String(shipping.phone || customer.phone || ''),
     createdAt: String(raw.created_at || new Date().toISOString()),
     totalPhp: Number(raw.total_price || 0),
+    refundedPhp: 0,
+    refunds: [],
     paymentMethod:
       Array.isArray(raw.payment_gateway_names) && raw.payment_gateway_names[0]
         ? String(raw.payment_gateway_names[0])
@@ -157,6 +582,7 @@ export function normalizeShopifyOrder(raw: Record<string, unknown>) {
     region,
     courier: String(latestFulfillment.tracking_company || 'Uratex Dedicated Fleet'),
     trackingNumber: String(latestFulfillment.tracking_number || ''),
+    trackingUrl: validateSafeHttpsUrl(String(latestFulfillment.tracking_url || '')),
     eta: latestFulfillment.shipment_status === 'delivered' ? 'Delivered' : 'Scheduled 2–5 business days',
     items: lineItems.map((item) => {
       const li = item as Record<string, unknown>;
@@ -243,4 +669,51 @@ export function sanitizeCancelBody(input: unknown): { reason: string; restock: b
   const reason =
     typeof body.reason === 'string' && allowedReasons.has(body.reason) ? body.reason : 'customer';
   return { reason, restock: Boolean(body.restock) };
+}
+
+export function sanitizeRefundBody(input: unknown): {
+  amountPhp: number;
+  reason: string;
+  restock: boolean;
+  notifyCustomer: boolean;
+} {
+  const body = (input && typeof input === 'object' ? input : {}) as {
+    amountPhp?: unknown;
+    reason?: unknown;
+    restock?: unknown;
+    notifyCustomer?: unknown;
+  };
+  const amount = Number(body.amountPhp);
+  const amountPhp = Number.isFinite(amount) && amount > 0 ? Math.min(amount, 10000000) : 0;
+  const reason = typeof body.reason === 'string' ? body.reason.trim().slice(0, 250) : 'Customer refund';
+  return {
+    amountPhp: Math.round(amountPhp * 100) / 100,
+    reason: reason || 'Customer refund',
+    restock: Boolean(body.restock),
+    notifyCustomer: body.notifyCustomer !== false,
+  };
+}
+
+export function sanitizeFulfillmentBody(input: unknown): {
+  courier: string;
+  trackingNumber: string;
+  trackingUrl: string;
+  notifyCustomer: boolean;
+} {
+  const body = (input && typeof input === 'object' ? input : {}) as {
+    courier?: unknown;
+    trackingNumber?: unknown;
+    trackingUrl?: unknown;
+    notifyCustomer?: unknown;
+  };
+  return {
+    courier:
+      typeof body.courier === 'string' && body.courier.trim()
+        ? body.courier.trim().slice(0, 80)
+        : 'Uratex Dedicated Fleet',
+    trackingNumber:
+      typeof body.trackingNumber === 'string' ? body.trackingNumber.trim().slice(0, 80) : '',
+    trackingUrl: validateSafeHttpsUrl(typeof body.trackingUrl === 'string' ? body.trackingUrl : ''),
+    notifyCustomer: body.notifyCustomer !== false,
+  };
 }

@@ -1,13 +1,16 @@
+import { requireAuth } from '../../_shared/auth';
 import {
   CfPagesContext,
-  getShopifyConfig,
   jsonResponse,
   normalizeShopifyOrder,
+  resolveShopifyConfig,
   shopifyRequest,
 } from '../../_shared/shopify';
 
 export const onRequestPost = async (context: CfPagesContext) => {
-  const config = getShopifyConfig(context.env);
+  const auth = await requireAuth(context, 'shopify:sync');
+  if (!auth.ok) return auth.response;
+  const config = await resolveShopifyConfig(context.env);
   if (!config.hasToken) {
     return jsonResponse({
       live: false,

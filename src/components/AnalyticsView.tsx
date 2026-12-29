@@ -8,16 +8,21 @@ import {
   XAxis,
   YAxis,
 } from 'recharts';
-import { Download, Printer } from 'lucide-react';
+import { Download, FileSpreadsheet, Printer } from 'lucide-react';
 import { CS_AGENTS } from '../data/seedData';
-import { InquiryTicket, InventoryItem, Order } from '../types/portal';
+import { InquiryTicket, InventoryItem, Order, RmaClaim } from '../types/portal';
 import {
+  buildCourierRegionSla,
   buildCsvDocument,
   buildDailyOrderSeries,
   buildInventoryCategoryStats,
   buildRegionalOrderBreakdown,
+  buildShiftSummaryCsv,
+  buildSkuReorderForecast,
+  buildTicketBreakdowns,
   calculateDashboardKpis,
   formatPhp,
+  formatShortDate,
   triggerCsvDownload,
 } from '../utils/portalLogic';
 
@@ -25,9 +30,10 @@ interface AnalyticsViewProps {
   orders: Order[];
   inquiries: InquiryTicket[];
   inventory: InventoryItem[];
+  rmaClaims: RmaClaim[];
 }
 
-export function AnalyticsView({ orders, inquiries, inventory }: AnalyticsViewProps) {
+export function AnalyticsView({ orders, inquiries, inventory, rmaClaims }: AnalyticsViewProps) {
   const [rangeDays, setRangeDays] = useState<7 | 30 | 90>(30);
 
   const kpis = useMemo(
@@ -56,6 +62,18 @@ export function AnalyticsView({ orders, inquiries, inventory }: AnalyticsViewPro
     [orders]
   );
 
+  const courierSla = useMemo(() => buildCourierRegionSla(orders), [orders]);
+
+  const reorderForecast = useMemo(
+    () => buildSkuReorderForecast(inventory, orders),
+    [inventory, orders]
+  );
+
+  const ticketBreakdowns = useMemo(
+    () => buildTicketBreakdowns(inquiries),
+    [inquiries]
+  );
+
   const agentStats = useMemo(() => {
     return CS_AGENTS.map((agent) => {
       const assigned = inquiries.filter((t) => t.assignee === agent);
@@ -79,6 +97,17 @@ export function AnalyticsView({ orders, inquiries, inventory }: AnalyticsViewPro
     triggerCsvDownload(`uratex-analytics-${rangeDays}d-${new Date().toISOString().slice(0, 10)}.csv`, csv);
   };
 
+  const handleExportShiftSummary = () => {
+    const csv = buildShiftSummaryCsv(
+      orders,
+      inquiries,
+      inventory,
+      rmaClaims,
+      new Date().toISOString()
+    );
+    triggerCsvDownload(`uratex-cs-shift-summary-${new Date().toISOString().slice(0, 10)}.csv`, csv);
+  };
+
   return (
     <div className="space-y-6">
       {/* Controls Bar */}
@@ -98,7 +127,15 @@ export function AnalyticsView({ orders, inquiries, inventory }: AnalyticsViewPro
           ))}
         </div>
 
-        <div className="flex items-center gap-2">
+        <div className="flex flex-wrap items-center gap-2">
+          <button
+            type="button"
+            onClick={handleExportShiftSummary}
+            className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium text-[#0B3B8C] bg-white border border-slate-200 rounded-lg hover:bg-slate-50 whitespace-nowrap shrink-0"
+          >
+            <FileSpreadsheet className="w-3.5 h-3.5" />
+            Export CS shift summary
+          </button>
           <button
             type="button"
             onClick={() => window.print()}
@@ -125,18 +162,14 @@ export function AnalyticsView({ orders, inquiries, inventory }: AnalyticsViewPro
           <p className="mt-2 text-2xl font-bold font-mono text-slate-900 tabular-nums">
             {kpis.avgResolutionHours} hrs
           </p>
-          <p className="mt-1 text-xs text-slate-500">
-            Target SLA: under 8.0 hrs
-          </p>
+          <p className="mt-1 text-xs text-slate-500">Target SLA: under 8.0 hrs</p>
         </div>
         <div className="p-5">
           <p className="text-xs font-medium text-slate-500">Avg. daily order volume</p>
           <p className="mt-2 text-2xl font-bold font-mono text-slate-900 tabular-nums">
             {avgDailyOrders}
           </p>
-          <p className="mt-1 text-xs text-slate-500">
-            Per interval over {rangeDays} days
-          </p>
+          <p className="mt-1 text-xs text-slate-500">Per interval over {rangeDays} days</p>
         </div>
         <div className="p-5">
           <p className="text-xs font-medium text-slate-500">Current Uratex stock</p>
@@ -167,27 +200,14 @@ export function AnalyticsView({ orders, inquiries, inventory }: AnalyticsViewPro
               Store order throughput across last {rangeDays} days
             </p>
           </div>
-          <div className="h-[270px] w-full">
+          <div className="h-[260px] w-full">
             <ResponsiveContainer width="100%" height="100%">
               <BarChart data={dailyVolumeSeries} margin={{ top: 8, right: 8, left: -12, bottom: 0 }}>
                 <CartesianGrid strokeDasharray="3 3" stroke="#E2E8F0" vertical={false} />
-                <XAxis
-                  dataKey="dateLabel"
-                  tick={{ fontSize: 11, fill: '#64748B' }}
-                  axisLine={false}
-                  tickLine={false}
-                />
-                <YAxis
-                  tick={{ fontSize: 11, fill: '#64748B' }}
-                  axisLine={false}
-                  tickLine={false}
-                />
+                <XAxis dataKey="dateLabel" tick={{ fontSize: 11, fill: '#64748B' }} axisLine={false} tickLine={false} />
+                <YAxis tick={{ fontSize: 11, fill: '#64748B' }} axisLine={false} tickLine={false} />
                 <Tooltip
-                  contentStyle={{
-                    borderRadius: 8,
-                    border: '1px solid #CBD5E1',
-                    fontSize: 12,
-                  }}
+                  contentStyle={{ borderRadius: 8, border: '1px solid #CBD5E1', fontSize: 12 }}
                   formatter={(value, name) =>
                     name === 'orders' ? [value, 'Orders'] : [formatPhp(Number(value)), 'Revenue']
                   }
@@ -219,7 +239,7 @@ export function AnalyticsView({ orders, inquiries, inventory }: AnalyticsViewPro
               </span>
             </div>
           </div>
-          <div className="h-[270px] w-full">
+          <div className="h-[260px] w-full">
             <ResponsiveContainer width="100%" height="100%">
               <BarChart
                 data={inventoryCategories}
@@ -228,22 +248,9 @@ export function AnalyticsView({ orders, inquiries, inventory }: AnalyticsViewPro
               >
                 <CartesianGrid strokeDasharray="3 3" stroke="#E2E8F0" horizontal={false} />
                 <XAxis type="number" tick={{ fontSize: 11, fill: '#64748B' }} axisLine={false} tickLine={false} />
-                <YAxis
-                  type="category"
-                  dataKey="category"
-                  width={130}
-                  tick={{ fontSize: 11, fill: '#334155' }}
-                  axisLine={false}
-                  tickLine={false}
-                />
-                <Tooltip
-                  contentStyle={{
-                    borderRadius: 8,
-                    border: '1px solid #CBD5E1',
-                    fontSize: 12,
-                  }}
-                />
-                <Bar dataKey="available" name="Available" stackId="a" fill="#0B3B8C" radius={[0, 0, 0, 0]} barSize={20} />
+                <YAxis type="category" dataKey="category" width={130} tick={{ fontSize: 11, fill: '#334155' }} axisLine={false} tickLine={false} />
+                <Tooltip contentStyle={{ borderRadius: 8, border: '1px solid #CBD5E1', fontSize: 12 }} />
+                <Bar dataKey="available" name="Available" stackId="a" fill="#0B3B8C" barSize={20} />
                 <Bar dataKey="reserved" name="Reserved" stackId="a" fill="#93C5FD" radius={[0, 4, 4, 0]} barSize={20} />
               </BarChart>
             </ResponsiveContainer>
@@ -251,34 +258,146 @@ export function AnalyticsView({ orders, inquiries, inventory }: AnalyticsViewPro
         </section>
       </div>
 
-      {/* Tables: Regional Demand + CS Agent Resolution Performance */}
+      {/* Ticket Volume Breakdown by Channel & Category */}
+      <div className="grid grid-cols-1 xl:grid-cols-2 gap-6">
+        <section className="bg-white border border-slate-200 rounded-lg p-5">
+          <div className="mb-4">
+            <h2 className="text-base font-semibold text-slate-900">Ticket volume by channel</h2>
+            <p className="text-xs text-slate-500 mt-0.5">Distribution of CS inquiries across PH support channels</p>
+          </div>
+          <div className="h-[220px] w-full">
+            <ResponsiveContainer width="100%" height="100%">
+              <BarChart data={ticketBreakdowns.byChannel} margin={{ top: 4, right: 12, left: -18, bottom: 0 }}>
+                <CartesianGrid strokeDasharray="3 3" stroke="#E2E8F0" vertical={false} />
+                <XAxis dataKey="channel" tick={{ fontSize: 11, fill: '#334155' }} axisLine={false} tickLine={false} />
+                <YAxis allowDecimals={false} tick={{ fontSize: 11, fill: '#64748B' }} axisLine={false} tickLine={false} />
+                <Tooltip contentStyle={{ borderRadius: 8, border: '1px solid #CBD5E1', fontSize: 12 }} />
+                <Bar dataKey="count" name="Tickets" fill="#0284C7" radius={[4, 4, 0, 0]} maxBarSize={42} />
+              </BarChart>
+            </ResponsiveContainer>
+          </div>
+        </section>
+
+        <section className="bg-white border border-slate-200 rounded-lg p-5">
+          <div className="mb-4">
+            <h2 className="text-base font-semibold text-slate-900">Ticket volume by category</h2>
+            <p className="text-xs text-slate-500 mt-0.5">Root drivers behind customer inquiries</p>
+          </div>
+          <div className="h-[220px] w-full">
+            <ResponsiveContainer width="100%" height="100%">
+              <BarChart
+                data={ticketBreakdowns.byCategory}
+                layout="vertical"
+                margin={{ top: 4, right: 18, left: 20, bottom: 0 }}
+              >
+                <CartesianGrid strokeDasharray="3 3" stroke="#E2E8F0" horizontal={false} />
+                <XAxis type="number" allowDecimals={false} tick={{ fontSize: 11, fill: '#64748B' }} axisLine={false} tickLine={false} />
+                <YAxis type="category" dataKey="category" width={132} tick={{ fontSize: 11, fill: '#334155' }} axisLine={false} tickLine={false} />
+                <Tooltip contentStyle={{ borderRadius: 8, border: '1px solid #CBD5E1', fontSize: 12 }} />
+                <Bar dataKey="count" name="Tickets" fill="#0B3B8C" radius={[0, 4, 4, 0]} barSize={16} />
+              </BarChart>
+            </ResponsiveContainer>
+          </div>
+        </section>
+      </div>
+
+      {/* SKU Sell-Through Speed & Reorder Date Forecasting */}
+      <section className="bg-white border border-slate-200 rounded-lg overflow-hidden">
+        <div className="px-5 py-4 border-b border-slate-200">
+          <h2 className="text-base font-semibold text-slate-900">SKU sell-through speed & reorder forecast</h2>
+          <p className="text-xs text-slate-500 mt-0.5">
+            Projected days of cover based on trailing velocity targeting 30 days of hub stock
+          </p>
+        </div>
+        <div className="overflow-x-auto">
+          <table className="w-full text-sm">
+            <thead className="bg-slate-50 border-b border-slate-200 text-xs font-medium text-slate-500">
+              <tr>
+                <th className="text-left px-5 py-2.5">SKU / Product</th>
+                <th className="text-left px-3 py-2.5">Hub</th>
+                <th className="text-right px-3 py-2.5">Available</th>
+                <th className="text-right px-3 py-2.5">Units / day</th>
+                <th className="text-right px-3 py-2.5">Days left</th>
+                <th className="text-left px-3 py-2.5">Est. stockout</th>
+                <th className="text-right px-3 py-2.5">Suggested reorder</th>
+                <th className="text-left px-5 py-2.5">Priority</th>
+              </tr>
+            </thead>
+            <tbody className="divide-y divide-slate-100">
+              {reorderForecast.slice(0, 8).map((row) => (
+                <tr key={row.sku} className="hover:bg-slate-50">
+                  <td className="px-5 py-2.5">
+                    <p className="text-xs font-medium text-slate-900">{row.name}</p>
+                    <p className="text-[11px] font-mono text-slate-500">{row.sku}</p>
+                  </td>
+                  <td className="px-3 py-2.5 text-xs text-slate-600 whitespace-nowrap">{row.warehouse}</td>
+                  <td className="px-3 py-2.5 text-right font-mono text-xs tabular-nums text-slate-800">{row.available}</td>
+                  <td className="px-3 py-2.5 text-right font-mono text-xs tabular-nums text-slate-700">{row.dailyVelocity}</td>
+                  <td className="px-3 py-2.5 text-right font-mono text-xs font-semibold tabular-nums text-slate-900">{row.daysRemaining}d</td>
+                  <td className="px-3 py-2.5 text-xs text-slate-600 whitespace-nowrap">
+                    {row.daysRemaining === 0 ? 'Out now' : formatShortDate(row.stockoutDateIso)}
+                  </td>
+                  <td className="px-3 py-2.5 text-right font-mono text-xs font-semibold tabular-nums text-[#0B3B8C]">
+                    +{row.recommendedReorderQty}
+                  </td>
+                  <td className="px-5 py-2.5 text-xs font-semibold whitespace-nowrap">
+                    <span
+                      className={
+                        row.urgency === 'Immediate'
+                          ? 'text-rose-700'
+                          : row.urgency === 'Soon'
+                            ? 'text-amber-700'
+                            : 'text-emerald-700'
+                      }
+                    >
+                      {row.urgency}
+                    </span>
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      </section>
+
+      {/* Tables: Courier Delivery SLA by PH Region + Regional Demand + CS Workload */}
       <div className="grid grid-cols-1 xl:grid-cols-2 gap-6">
         <section className="bg-white border border-slate-200 rounded-lg overflow-hidden">
           <div className="px-5 py-4 border-b border-slate-200">
-            <h2 className="text-base font-semibold text-slate-900">Active orders by region</h2>
-            <p className="text-xs text-slate-500 mt-0.5">Tracked non-cancelled Shopify volume</p>
+            <h2 className="text-base font-semibold text-slate-900">Courier delivery SLA by PH region</h2>
+            <p className="text-xs text-slate-500 mt-0.5">Average transit days and on-time percentage vs regional target</p>
           </div>
           <div className="overflow-x-auto">
             <table className="w-full text-sm">
               <thead className="bg-slate-50 border-b border-slate-200 text-xs font-medium text-slate-500">
                 <tr>
                   <th className="text-left px-5 py-2.5">Region</th>
-                  <th className="text-right px-3 py-2.5">Orders</th>
-                  <th className="text-right px-5 py-2.5">Revenue</th>
+                  <th className="text-right px-3 py-2.5">Shipments</th>
+                  <th className="text-right px-3 py-2.5">Avg days</th>
+                  <th className="text-right px-3 py-2.5">Target</th>
+                  <th className="text-right px-5 py-2.5">On-time %</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-100">
-                {regionalBreakdown.map((row) => (
-                  <tr key={row.region}>
-                    <td className="px-5 py-3 font-medium text-slate-900">{row.region}</td>
-                    <td className="px-3 py-3 text-right font-mono text-xs text-slate-700 tabular-nums">
-                      {row.orders}
-                    </td>
-                    <td className="px-5 py-3 text-right font-mono text-xs font-semibold text-slate-900 tabular-nums">
-                      {formatPhp(row.revenuePhp)}
-                    </td>
-                  </tr>
-                ))}
+                {courierSla.map((row) => {
+                  const rev = regionalBreakdown.find((r) => r.region === row.region)?.revenuePhp || 0;
+                  return (
+                    <tr key={row.region}>
+                      <td className="px-5 py-3">
+                        <p className="font-medium text-slate-900 text-xs">{row.region}</p>
+                        <p className="text-[11px] font-mono text-slate-500 tabular-nums">{formatPhp(rev)}</p>
+                      </td>
+                      <td className="px-3 py-3 text-right font-mono text-xs tabular-nums text-slate-700">{row.shipments}</td>
+                      <td className="px-3 py-3 text-right font-mono text-xs tabular-nums text-slate-900">{row.avgDays}d</td>
+                      <td className="px-3 py-3 text-right font-mono text-xs tabular-nums text-slate-500">≤ {row.targetDays}d</td>
+                      <td className="px-5 py-3 text-right font-mono text-xs font-semibold tabular-nums">
+                        <span className={row.onTimePct >= 90 ? 'text-emerald-700' : 'text-amber-700'}>
+                          {row.onTimePct}%
+                        </span>
+                      </td>
+                    </tr>
+                  );
+                })}
               </tbody>
             </table>
           </div>
@@ -302,16 +421,10 @@ export function AnalyticsView({ orders, inquiries, inventory }: AnalyticsViewPro
               <tbody className="divide-y divide-slate-100">
                 {agentStats.map((row) => (
                   <tr key={row.agent}>
-                    <td className="px-5 py-3 font-medium text-slate-900">{row.agent}</td>
-                    <td className="px-3 py-3 text-right font-mono text-xs text-slate-700 tabular-nums">
-                      {row.open}
-                    </td>
-                    <td className="px-3 py-3 text-right font-mono text-xs text-emerald-700 tabular-nums">
-                      {row.resolved}
-                    </td>
-                    <td className="px-5 py-3 text-right font-mono text-xs font-semibold text-slate-900 tabular-nums">
-                      {row.resolutionPct}%
-                    </td>
+                    <td className="px-5 py-3 font-medium text-slate-900 text-xs">{row.agent}</td>
+                    <td className="px-3 py-3 text-right font-mono text-xs text-slate-700 tabular-nums">{row.open}</td>
+                    <td className="px-3 py-3 text-right font-mono text-xs text-emerald-700 tabular-nums">{row.resolved}</td>
+                    <td className="px-5 py-3 text-right font-mono text-xs font-semibold text-slate-900 tabular-nums">{row.resolutionPct}%</td>
                   </tr>
                 ))}
               </tbody>

@@ -1,14 +1,20 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { AppShell } from './components/AppShell';
 import { AnalyticsView } from './components/AnalyticsView';
+import { ChangePasswordModal } from './components/ChangePasswordModal';
+import { CustomersView } from './components/CustomersView';
 import { InquiriesView } from './components/InquiriesView';
 import { InventoryView } from './components/InventoryView';
+import { LoginView } from './components/LoginView';
 import { OrdersView } from './components/OrdersView';
 import { OverviewView } from './components/OverviewView';
+import { RmaView } from './components/RmaView';
 import { SettingsView } from './components/SettingsView';
 import { TrackingView } from './components/TrackingView';
-import { CS_AGENTS } from './data/seedData';
+import { UsersView } from './components/UsersView';
 import {
+  AuditLine,
+  AuthUser,
   DeliveryRegion,
   InquiryCategory,
   InquiryPriority,
@@ -16,29 +22,112 @@ import {
   Order,
   PortalState,
   PortalView,
+  RmaClaim,
+  RmaType,
+  ShopifyCredentialsStatus,
   ShopifyStatusResponse,
+  TransferStatus,
+  WarehouseHub,
+  WebhookEventSummary,
 } from './types/portal';
-import { applyStockAdjustment, calculateDashboardKpis } from './utils/portalLogic';
+import { loginWithPassword, logoutSession, setOnUnauthorized } from './utils/authApi';
+import { canAccessView, hasPermission } from './utils/rbac';
+import {
+  applyAuditCommit,
+  applyHubTransfer,
+  applyOrderRefund,
+  applyStockAdjustment,
+  autoEscalateOverdueTickets,
+  calculateDashboardKpis,
+} from './utils/portalLogic';
 import {
   cancelShopifyOrder,
+  clearShopifyCredentials,
+  fetchShopifyCredentials,
   fetchShopifyStatus,
+  fetchWorkspaceD1,
+  fulfillShopifyOrder,
+  generateShopifyToken,
   patchShopifyOrder,
+  pullShopifyInventory,
+  pushShopifyInventory,
+  refundShopifyOrder,
+  saveShopifyCredentials,
+  saveWorkspaceD1,
   triggerShopifySync,
 } from './utils/shopifyApi';
-import { loadPortalState, resetPortalState, savePortalState } from './utils/storage';
+import {
+  hydratePortalState,
+  loadPortalState,
+  resetPortalState,
+  savePortalState,
+} from './utils/storage';
 
 export default function App() {
+  const [currentUser, setCurrentUser] = useState<AuthUser | null>(null);
+  const [authNotice, setAuthNotice] = useState<string | null>(null);
+  const [showChangePassword, setShowChangePassword] = useState(false);
+
   const [portalState, setPortalState] = useState<PortalState>(() => loadPortalState());
   const [activeView, setActiveView] = useState<PortalView>('overview');
   const [selectedOrderId, setSelectedOrderId] = useState<string | null>(null);
   const [selectedTicketId, setSelectedTicketId] = useState<string | null>(null);
   const [shopifyStatus, setShopifyStatus] = useState<ShopifyStatusResponse | null>(null);
+  const [credentialsStatus, setCredentialsStatus] = useState<ShopifyCredentialsStatus | null>(null);
+  const [d1Bound, setD1Bound] = useState(false);
+  const [webhookEvents, setWebhookEvents] = useState<WebhookEventSummary[]>([]);
   const [isSyncing, setIsSyncing] = useState(false);
   const [toastMessage, setToastMessage] = useState<string | null>(null);
+  const d1HydratedRef = useRef(false);
 
   const notify = useCallback((msg: string) => {
     setToastMessage(msg);
   }, []);
+
+  // Register global 401 session-expiry handler
+  useEffect(() => {
+    setOnUnauthorized(() => {
+      setCurrentUser(null);
+      setShopifyStatus(null);
+      setCredentialsStatus(null);
+      d1HydratedRef.current = false;
+      setAuthNotice('Your session expired. Please sign in again.');
+    });
+    return () => setOnUnauthorized(null);
+  }, []);
+
+  const handleLogin = useCallback(async (email: string, password: string) => {
+    const session = await loginWithPassword(email, password);
+    setAuthNotice(null);
+    setActiveView('overview');
+    setCurrentUser(session.user);
+    setToastMessage(`Welcome back, ${session.user.fullName}.`);
+  }, []);
+
+  const handleLogout = useCallback(async () => {
+    await logoutSession();
+    setCurrentUser(null);
+    setShopifyStatus(null);
+    setCredentialsStatus(null);
+    setSelectedOrderId(null);
+    setSelectedTicketId(null);
+    setShowChangePassword(false);
+    d1HydratedRef.current = false;
+    setActiveView('overview');
+    setAuthNotice('You have been signed out.');
+  }, []);
+
+  const handleNavigate = useCallback(
+    (view: PortalView) => {
+      if (!currentUser) return;
+      if (!canAccessView(currentUser.role, view)) {
+        notify('You do not have permission to open that section.');
+        return;
+      }
+      setActiveView(view);
+    },
+    [currentUser, notify]
+  );
 
   useEffect(() => {
     if (!toastMessage) return;
@@ -46,23 +135,95 @@ export default function App() {
     return () => clearTimeout(timer);
   }, [toastMessage]);
 
+  // Always mirror workspace changes locally when signed in with write permission
   useEffect(() => {
+    if (!currentUser || !hasPermission(currentUser.role, 'workspace:write')) return;
     savePortalState(portalState);
-  }, [portalState]);
+  }, [portalState, currentUser]);
+
+  // Cloudflare D1 hydration after sign-in (falls back gracefully to localStorage when unbound)
+  useEffect(() => {
+    if (!currentUser) return;
+    let active = true;
+    void (async () => {
+      const ws = await fetchWorkspaceD1();
+      if (!active) return;
+      setD1Bound(ws.d1Bound);
+      setWebhookEvents(ws.webhookEvents);
+      if (ws.d1Bound && ws.state) {
+        setPortalState(hydratePortalState(ws.state));
+      }
+      d1HydratedRef.current = true;
+    })();
+    return () => {
+      active = false;
+    };
+  }, [currentUser]);
+
+  // Debounced PUT /api/workspace when D1 is bound and user can write
+  useEffect(() => {
+    if (!currentUser || !d1Bound || !d1HydratedRef.current) return;
+    if (!hasPermission(currentUser.role, 'workspace:write')) return;
+    const timer = window.setTimeout(() => {
+      void saveWorkspaceD1(portalState);
+    }, 1200);
+    return () => window.clearTimeout(timer);
+  }, [portalState, d1Bound, currentUser]);
 
   const refreshShopifyStatus = useCallback(async () => {
+    if (!currentUser) return;
     const status = await fetchShopifyStatus();
     setShopifyStatus(status);
-  }, []);
+    if (hasPermission(currentUser.role, 'shopify:credentials')) {
+      const creds = await fetchShopifyCredentials();
+      setCredentialsStatus(creds);
+    } else {
+      setCredentialsStatus(null);
+    }
+  }, [currentUser]);
 
   useEffect(() => {
+    if (!currentUser) return;
     void refreshShopifyStatus();
-  }, [refreshShopifyStatus]);
+  }, [currentUser, refreshShopifyStatus]);
+
+  const handleSaveCredentials = useCallback(
+    async (payload: { storeUrl: string; clientId: string; clientSecret?: string; apiVersion: string }) => {
+      const updated = await saveShopifyCredentials(payload);
+      setCredentialsStatus(updated);
+      notify(updated.message || 'Shopify credentials saved.');
+      return updated;
+    },
+    [notify]
+  );
+
+  const handleGenerateToken = useCallback(async () => {
+    const updated = await generateShopifyToken();
+    setCredentialsStatus(updated);
+    const status = await fetchShopifyStatus();
+    setShopifyStatus(status);
+    notify(updated.message || 'Generated and stored new Shopify access token.');
+    return updated;
+  }, [notify]);
+
+  const handleClearCredentials = useCallback(async () => {
+    const updated = await clearShopifyCredentials();
+    setCredentialsStatus(updated);
+    const status = await fetchShopifyStatus();
+    setShopifyStatus(status);
+    notify(updated.message || 'Stored Shopify credentials cleared.');
+    return updated;
+  }, [notify]);
 
   const kpis = useMemo(
     () =>
       calculateDashboardKpis(portalState.orders, portalState.inquiries, portalState.inventory),
     [portalState.orders, portalState.inquiries, portalState.inventory]
+  );
+
+  const openRmaCount = useMemo(
+    () => portalState.rmaClaims.filter((r) => r.status !== 'Completed' && r.status !== 'Denied').length,
+    [portalState.rmaClaims]
   );
 
   const handleSyncShopify = useCallback(async () => {
@@ -93,7 +254,7 @@ export default function App() {
   const handleUpdateOrder = useCallback(
     async (
       orderId: string,
-      updates: Partial<Pick<Order, 'status' | 'courier' | 'trackingNumber' | 'shippingAddress' | 'eta'>>
+      updates: Partial<Pick<Order, 'status' | 'courier' | 'trackingNumber' | 'trackingUrl' | 'shippingAddress' | 'eta'>>
     ) => {
       const existing = portalState.orders.find((o) => o.id === orderId);
       if (!existing) return;
@@ -118,7 +279,12 @@ export default function App() {
                   },
                 ]
               : o.trackingHistory;
-          return { ...o, ...updates, trackingHistory: nextHistory };
+          return {
+            ...o,
+            ...updates,
+            deliveredAt: updates.status === 'Delivered' ? o.deliveredAt || nowIso : o.deliveredAt,
+            trackingHistory: nextHistory,
+          };
         }),
       }));
 
@@ -134,6 +300,112 @@ export default function App() {
     [portalState.orders, notify]
   );
 
+  const handleBulkUpdateOrders = useCallback(
+    (orderIds: string[], updates: Partial<Pick<Order, 'status' | 'courier'>>) => {
+      const idSet = new Set(orderIds);
+      const nowIso = new Date().toISOString();
+      setPortalState((prev) => ({
+        ...prev,
+        orders: prev.orders.map((o) => {
+          if (!idSet.has(o.id)) return o;
+          const detail = [
+            updates.status ? `Bulk status → ${updates.status}` : '',
+            updates.courier ? `Courier → ${updates.courier}` : '',
+          ]
+            .filter(Boolean)
+            .join(' · ');
+          return {
+            ...o,
+            ...updates,
+            deliveredAt: updates.status === 'Delivered' ? o.deliveredAt || nowIso : o.deliveredAt,
+            trackingHistory: [
+              ...o.trackingHistory,
+              {
+                id: `t-bulk-${Date.now()}-${o.id}`,
+                stage: updates.status ? `Bulk updated to ${updates.status}` : 'Bulk courier assigned',
+                location: updates.courier || o.courier,
+                timestamp: nowIso,
+                detail,
+              },
+            ],
+          };
+        }),
+      }));
+      notify(`Updated ${orderIds.length} selected order(s).`);
+    },
+    [notify]
+  );
+
+  const handleFulfillOrder = useCallback(
+    async (
+      orderId: string,
+      payload: { courier: string; trackingNumber: string; trackingUrl?: string; notifyCustomer: boolean }
+    ) => {
+      const existing = portalState.orders.find((o) => o.id === orderId);
+      if (!existing) return;
+
+      const res = await fulfillShopifyOrder(existing.shopifyOrderId, payload);
+      const nowIso = new Date().toISOString();
+      setPortalState((prev) => ({
+        ...prev,
+        orders: prev.orders.map((o) =>
+          o.id === orderId
+            ? {
+                ...o,
+                status: 'Shipped',
+                courier: res.courier,
+                trackingNumber: res.trackingNumber,
+                trackingUrl: res.trackingUrl || o.trackingUrl,
+                trackingHistory: [
+                  ...o.trackingHistory,
+                  {
+                    id: `t-ful-${Date.now()}`,
+                    stage: 'Fulfillment created',
+                    location: res.courier,
+                    timestamp: nowIso,
+                    detail: `Tracking # ${res.trackingNumber}${res.live ? ' (Shopify synced)' : ''}`,
+                  },
+                ],
+              }
+            : o
+        ),
+      }));
+      notify(res.message);
+    },
+    [portalState.orders, notify]
+  );
+
+  const handleRefundOrder = useCallback(
+    async (
+      orderId: string,
+      payload: { amountPhp: number; reason: string; restock: boolean }
+    ) => {
+      const existing = portalState.orders.find((o) => o.id === orderId);
+      if (!existing) return;
+
+      const res = await refundShopifyOrder(existing.shopifyOrderId, payload);
+      const nowIso = new Date().toISOString();
+      setPortalState((prev) => ({
+        ...prev,
+        orders: prev.orders.map((o) =>
+          o.id === orderId
+            ? applyOrderRefund(
+                o,
+                res.amountPhp,
+                payload.reason,
+                payload.restock,
+                currentUser?.fullName || 'CS Team',
+                res.live ? 'shopify' : 'workspace',
+                nowIso
+              )
+            : o
+        ),
+      }));
+      notify(res.message);
+    },
+    [portalState.orders, currentUser?.fullName, notify]
+  );
+
   const handleAddOrderNote = useCallback(
     (orderId: string, author: string, body: string) => {
       const nowIso = new Date().toISOString();
@@ -143,10 +415,7 @@ export default function App() {
           o.id === orderId
             ? {
                 ...o,
-                notes: [
-                  ...o.notes,
-                  { id: `n-${Date.now()}`, author, body, createdAt: nowIso },
-                ],
+                notes: [...o.notes, { id: `n-${Date.now()}`, author, body, createdAt: nowIso }],
               }
             : o
         ),
@@ -180,7 +449,7 @@ export default function App() {
                   previousQty: adj.previousQty,
                   newQty: adj.newQty,
                   reason: `Cancelled Order ${orderId} Restock`,
-                  actor: CS_AGENTS[0],
+                  actor: currentUser?.fullName || 'CS Team',
                   createdAt: nowIso,
                 },
                 ...nextLogs,
@@ -224,7 +493,7 @@ export default function App() {
         notify(`Order ${orderId} cancelled in workspace.`);
       }
     },
-    [portalState.orders, notify]
+    [portalState.orders, currentUser?.fullName, notify]
   );
 
   const handleCreateOrder = useCallback(
@@ -251,6 +520,8 @@ export default function App() {
         customerPhone: draft.customerPhone,
         createdAt: nowIso,
         totalPhp: draft.quantity * draft.unitPricePhp,
+        refundedPhp: 0,
+        refunds: [],
         paymentMethod: draft.paymentMethod,
         paymentStatus: draft.paymentMethod === 'COD' ? 'pending' : 'paid',
         status: 'Pending',
@@ -316,6 +587,22 @@ export default function App() {
     },
     [notify]
   );
+
+  const handleAutoEscalateOverdue = useCallback(() => {
+    const nowIso = new Date().toISOString();
+    const result = autoEscalateOverdueTickets(portalState.inquiries, nowIso, 'SLA Watchdog');
+    if (result.escalatedCount > 0) {
+      setPortalState((prev) => ({
+        ...prev,
+        inquiries: autoEscalateOverdueTickets(prev.inquiries, nowIso, 'SLA Watchdog').updatedInquiries,
+      }));
+    }
+    notify(
+      result.escalatedCount > 0
+        ? `Auto-escalated ${result.escalatedCount} breached ticket(s) to Urgent priority.`
+        : 'All breached tickets are already escalated to Urgent.'
+    );
+  }, [portalState.inquiries, notify]);
 
   const handleSendTicketMessage = useCallback(
     (ticketId: string, role: 'agent' | 'internal', senderName: string, body: string) => {
@@ -389,6 +676,82 @@ export default function App() {
     [portalState.inquiries.length, notify]
   );
 
+  const handleCreateRma = useCallback(
+    (draft: {
+      orderId: string;
+      sku: string;
+      productName: string;
+      customerName: string;
+      customerEmail: string;
+      type: RmaType;
+      reason: string;
+      pickupDate?: string;
+      assignee: string;
+    }) => {
+      const nowIso = new Date().toISOString();
+      const newRma: RmaClaim = {
+        id: `RMA-${4013 + portalState.rmaClaims.length}`,
+        orderId: draft.orderId,
+        customerName: draft.customerName,
+        customerEmail: draft.customerEmail,
+        sku: draft.sku,
+        productName: draft.productName,
+        type: draft.type,
+        status: 'Requested',
+        reason: draft.reason,
+        pickupDate: draft.pickupDate,
+        resolutionNotes: 'Initial claim logged by CS desk.',
+        assignee: draft.assignee,
+        createdAt: nowIso,
+        updatedAt: nowIso,
+      };
+      setPortalState((prev) => ({
+        ...prev,
+        rmaClaims: [newRma, ...prev.rmaClaims],
+      }));
+      notify(`Logged ${newRma.id} for order ${newRma.orderId}.`);
+    },
+    [portalState.rmaClaims.length, notify]
+  );
+
+  const handleUpdateRma = useCallback(
+    (
+      rmaId: string,
+      updates: Partial<Pick<RmaClaim, 'status' | 'pickupDate' | 'replacementTracking' | 'resolutionNotes' | 'assignee'>>
+    ) => {
+      const nowIso = new Date().toISOString();
+      setPortalState((prev) => ({
+        ...prev,
+        rmaClaims: prev.rmaClaims.map((r) =>
+          r.id === rmaId ? { ...r, ...updates, updatedAt: nowIso } : r
+        ),
+      }));
+      notify(`Updated ${rmaId}${updates.status ? ` → ${updates.status}` : ''}.`);
+    },
+    [notify]
+  );
+
+  const handleAddCustomerNote = useCallback(
+    (customerEmail: string, author: string, body: string) => {
+      const nowIso = new Date().toISOString();
+      setPortalState((prev) => ({
+        ...prev,
+        customerNotes: [
+          {
+            id: `cn-${Date.now()}`,
+            customerEmail,
+            author,
+            body,
+            createdAt: nowIso,
+          },
+          ...prev.customerNotes,
+        ],
+      }));
+      notify(`Saved note for ${customerEmail}.`);
+    },
+    [notify]
+  );
+
   const handleAdjustStock = useCallback(
     (sku: string, delta: number, reason: string) => {
       const nowIso = new Date().toISOString();
@@ -408,7 +771,7 @@ export default function App() {
               previousQty: res.previousQty,
               newQty: res.newQty,
               reason,
-              actor: CS_AGENTS[0],
+              actor: currentUser?.fullName || 'CS Team',
               createdAt: nowIso,
             },
             ...prev.stockLogs,
@@ -417,7 +780,180 @@ export default function App() {
       });
       notify(`Stock updated for ${sku} (${delta >= 0 ? `+${delta}` : delta}).`);
     },
+    [currentUser?.fullName, notify]
+  );
+
+  const handlePullShopifyInventory = useCallback(async () => {
+    try {
+      const res = await pullShopifyInventory();
+      if (res.live && res.levels.length > 0) {
+        const map = new Map(res.levels.map((l) => [l.sku.toLowerCase(), l.onHand]));
+        setPortalState((prev) => ({
+          ...prev,
+          inventory: prev.inventory.map((item) => {
+            const liveQty = map.get(item.sku.toLowerCase());
+            return typeof liveQty === 'number' ? { ...item, onHand: liveQty } : item;
+          }),
+          lastSyncedAt: res.syncedAt || new Date().toISOString(),
+        }));
+        notify(`Pulled live stock quantities for ${res.levels.length} Shopify variants.`);
+      } else {
+        notify(res.message);
+      }
+    } catch (err) {
+      notify(err instanceof Error ? err.message : 'Unable to pull Shopify inventory.');
+    }
+  }, [notify]);
+
+  const handlePushShopifyInventory = useCallback(
+    async (sku: string, onHand: number) => {
+      try {
+        const res = await pushShopifyInventory({ sku, onHand });
+        notify(res.message);
+      } catch (err) {
+        notify(err instanceof Error ? err.message : `Failed to push ${sku} to Shopify.`);
+      }
+    },
     [notify]
+  );
+
+  const handleCreateTransfer = useCallback(
+    (draft: {
+      sku: string;
+      quantity: number;
+      fromHub: WarehouseHub;
+      toHub: WarehouseHub;
+      referenceNote: string;
+    }) => {
+      const nowIso = new Date().toISOString();
+      const item = portalState.inventory.find((i) => i.sku === draft.sku);
+      const id = `TRF-${882 + portalState.stockTransfers.length}`;
+      setPortalState((prev) => ({
+        ...prev,
+        stockTransfers: [
+          {
+            id,
+            sku: draft.sku,
+            productName: item ? `${item.name} (${item.sizeVariant})` : draft.sku,
+            quantity: draft.quantity,
+            fromHub: draft.fromHub,
+            toHub: draft.toHub,
+            status: 'Requested',
+            requestedBy: currentUser?.fullName || 'CS Team',
+            referenceNote: draft.referenceNote,
+            createdAt: nowIso,
+            updatedAt: nowIso,
+          },
+          ...prev.stockTransfers,
+        ],
+      }));
+      notify(`Created transfer ${id}: ${draft.quantity}× ${draft.sku} → ${draft.toHub}.`);
+    },
+    [portalState.inventory, portalState.stockTransfers.length, currentUser?.fullName, notify]
+  );
+
+  const handleUpdateTransferStatus = useCallback(
+    (transferId: string, status: TransferStatus) => {
+      const nowIso = new Date().toISOString();
+      setPortalState((prev) => {
+        const trf = prev.stockTransfers.find((t) => t.id === transferId);
+        let nextInventory = prev.inventory;
+        let nextLogs = prev.stockLogs;
+
+        if (trf && status === 'Received') {
+          const applied = applyHubTransfer(nextInventory, trf, nowIso);
+          if (applied) {
+            nextInventory = applied.updatedItems;
+            nextLogs = [
+              {
+                id: `log-trf-${Date.now()}`,
+                sku: trf.sku,
+                productName: trf.productName,
+                delta: 0,
+                previousQty: applied.previousQty,
+                newQty: applied.newQty,
+                reason: `Hub Transfer ${trf.id} (${trf.fromHub} → ${trf.toHub})`,
+                actor: currentUser?.fullName || 'CS Team',
+                createdAt: nowIso,
+              },
+              ...nextLogs,
+            ];
+          }
+        }
+
+        return {
+          ...prev,
+          inventory: nextInventory,
+          stockLogs: nextLogs,
+          stockTransfers: prev.stockTransfers.map((t) =>
+            t.id === transferId
+              ? {
+                  ...t,
+                  status,
+                  updatedAt: nowIso,
+                  receivedAt: status === 'Received' ? nowIso : t.receivedAt,
+                }
+              : t
+          ),
+        };
+      });
+      notify(`Transfer ${transferId} marked ${status}.`);
+    },
+    [currentUser?.fullName, notify]
+  );
+
+  const handleCommitAudit = useCallback(
+    (draft: {
+      warehouse: WarehouseHub;
+      auditor: string;
+      notes: string;
+      lines: AuditLine[];
+      totalVarianceUnits: number;
+      totalVarianceValuePhp: number;
+    }) => {
+      const nowIso = new Date().toISOString();
+      const auditId = `AUD-${nowIso.slice(0, 10).replaceAll('-', '')}-${String(portalState.auditSessions.length + 1).padStart(2, '0')}`;
+      setPortalState((prev) => {
+        const nextInventory = applyAuditCommit(prev.inventory, draft.lines, nowIso);
+        const varianceLogs = draft.lines
+          .filter((l) => l.varianceUnits !== 0)
+          .map((l) => ({
+            id: `log-aud-${Date.now()}-${l.sku}`,
+            sku: l.sku,
+            productName: l.productName,
+            delta: l.varianceUnits,
+            previousQty: l.systemQty,
+            newQty: l.countedQty,
+            reason: `Audit ${auditId}: ${l.reasonCode}`,
+            actor: draft.auditor,
+            createdAt: nowIso,
+          }));
+
+        return {
+          ...prev,
+          inventory: nextInventory,
+          stockLogs: [...varianceLogs, ...prev.stockLogs],
+          auditSessions: [
+            {
+              id: auditId,
+              warehouse: draft.warehouse,
+              auditor: draft.auditor,
+              status: 'Committed',
+              createdAt: nowIso,
+              totalVarianceUnits: draft.totalVarianceUnits,
+              totalVarianceValuePhp: draft.totalVarianceValuePhp,
+              notes: draft.notes,
+              lines: draft.lines,
+            },
+            ...prev.auditSessions,
+          ],
+        };
+      });
+      notify(
+        `Committed cycle count ${auditId} (${draft.warehouse}). Net variance: ${draft.totalVarianceUnits > 0 ? `+${draft.totalVarianceUnits}` : draft.totalVarianceUnits} units.`
+      );
+    },
+    [portalState.auditSessions.length, notify]
   );
 
   const handleAddCannedReply = useCallback(
@@ -449,23 +985,36 @@ export default function App() {
     notify('Workspace reset to default Uratex Philippines dataset.');
   }, [notify]);
 
+  if (!currentUser) {
+    return <LoginView onLogin={handleLogin} notice={authNotice} />;
+  }
+
+  const canSync = hasPermission(currentUser.role, 'shopify:sync');
   const headerAction =
     activeView === 'inquiries'
-      ? { label: 'View orders', onClick: () => setActiveView('orders') }
-      : { label: isSyncing ? 'Syncing...' : 'Sync Shopify', onClick: () => void handleSyncShopify() };
+      ? { label: 'View orders', onClick: () => handleNavigate('orders') }
+      : canSync
+        ? { label: isSyncing ? 'Syncing...' : 'Sync Shopify', onClick: () => void handleSyncShopify() }
+        : { label: null, onClick: () => {} };
 
   return (
+    <>
     <AppShell
       activeView={activeView}
-      onNavigate={setActiveView}
+      onNavigate={handleNavigate}
       openOrdersCount={kpis.openOrders}
       openInquiriesCount={kpis.openInquiries}
+      openRmaCount={openRmaCount}
       lowStockCount={kpis.lowStockSkus}
+      d1Bound={d1Bound}
       shopifyStatus={shopifyStatus}
       toastMessage={toastMessage}
       onDismissToast={() => setToastMessage(null)}
       headerActionLabel={headerAction.label}
       onHeaderAction={headerAction.onClick}
+      currentUser={currentUser}
+      onLogout={() => void handleLogout()}
+      onOpenChangePassword={() => setShowChangePassword(true)}
     >
       {activeView === 'overview' && (
         <OverviewView
@@ -490,6 +1039,9 @@ export default function App() {
           selectedOrderId={selectedOrderId}
           onSelectOrder={setSelectedOrderId}
           onUpdateOrder={handleUpdateOrder}
+          onBulkUpdateOrders={handleBulkUpdateOrders}
+          onFulfillOrder={handleFulfillOrder}
+          onRefundOrder={handleRefundOrder}
           onAddOrderNote={handleAddOrderNote}
           onCancelOrder={handleCancelOrder}
           onCreateOrder={handleCreateOrder}
@@ -514,6 +1066,7 @@ export default function App() {
           selectedTicketId={selectedTicketId}
           onSelectTicket={setSelectedTicketId}
           onUpdateTicketMeta={handleUpdateTicketMeta}
+          onAutoEscalateOverdue={handleAutoEscalateOverdue}
           onSendMessage={handleSendTicketMessage}
           onCreateTicket={handleCreateTicket}
           onOpenOrder={(orderId) => {
@@ -523,11 +1076,49 @@ export default function App() {
         />
       )}
 
+      {activeView === 'rma' && (
+        <RmaView
+          rmaClaims={portalState.rmaClaims}
+          orders={portalState.orders}
+          onCreateRma={handleCreateRma}
+          onUpdateRma={handleUpdateRma}
+          onOpenOrder={(orderId) => {
+            setSelectedOrderId(orderId);
+            setActiveView('orders');
+          }}
+        />
+      )}
+
+      {activeView === 'customers' && (
+        <CustomersView
+          orders={portalState.orders}
+          inquiries={portalState.inquiries}
+          rmaClaims={portalState.rmaClaims}
+          customerNotes={portalState.customerNotes}
+          onAddCustomerNote={handleAddCustomerNote}
+          onOpenOrder={(orderId) => {
+            setSelectedOrderId(orderId);
+            setActiveView('orders');
+          }}
+          onOpenTicket={(ticketId) => {
+            setSelectedTicketId(ticketId);
+            setActiveView('inquiries');
+          }}
+        />
+      )}
+
       {activeView === 'inventory' && (
         <InventoryView
           inventory={portalState.inventory}
           stockLogs={portalState.stockLogs}
+          stockTransfers={portalState.stockTransfers}
+          auditSessions={portalState.auditSessions}
           onAdjustStock={handleAdjustStock}
+          onPullShopifyInventory={handlePullShopifyInventory}
+          onPushShopifyInventory={handlePushShopifyInventory}
+          onCreateTransfer={handleCreateTransfer}
+          onUpdateTransferStatus={handleUpdateTransferStatus}
+          onCommitAudit={handleCommitAudit}
         />
       )}
 
@@ -536,22 +1127,42 @@ export default function App() {
           orders={portalState.orders}
           inquiries={portalState.inquiries}
           inventory={portalState.inventory}
+          rmaClaims={portalState.rmaClaims}
         />
       )}
 
-      {activeView === 'settings' && (
+      {activeView === 'users' && hasPermission(currentUser.role, 'users:manage') && (
+        <UsersView currentUser={currentUser} onNotify={notify} />
+      )}
+
+      {activeView === 'settings' && hasPermission(currentUser.role, 'settings:view') && (
         <SettingsView
           shopifyStatus={shopifyStatus}
+          credentialsStatus={credentialsStatus}
+          d1Bound={d1Bound}
+          webhookEvents={webhookEvents}
           lastSyncedAt={portalState.lastSyncedAt}
           isSyncing={isSyncing}
           cannedReplies={portalState.cannedReplies}
           onRefreshStatus={refreshShopifyStatus}
+          onSaveCredentials={handleSaveCredentials}
+          onGenerateToken={handleGenerateToken}
+          onClearCredentials={handleClearCredentials}
           onSyncShopify={handleSyncShopify}
           onAddCannedReply={handleAddCannedReply}
           onDeleteCannedReply={handleDeleteCannedReply}
           onResetWorkspace={handleResetWorkspace}
+          canManageCredentials={hasPermission(currentUser.role, 'shopify:credentials')}
+          canResetWorkspace={hasPermission(currentUser.role, 'workspace:reset')}
         />
       )}
     </AppShell>
+    {showChangePassword && (
+      <ChangePasswordModal
+        onClose={() => setShowChangePassword(false)}
+        onSuccess={(msg) => notify(msg)}
+      />
+    )}
+    </>
   );
 }

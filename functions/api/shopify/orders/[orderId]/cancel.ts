@@ -1,14 +1,17 @@
+import { requireAuth } from '../../../../_shared/auth';
 import {
   CfPagesContext,
-  getShopifyConfig,
   jsonResponse,
+  resolveShopifyConfig,
   SAFE_ORDER_ID_REGEX,
   sanitizeCancelBody,
   shopifyRequest,
 } from '../../../../_shared/shopify';
 
 export const onRequestPost = async (context: CfPagesContext) => {
-  const config = getShopifyConfig(context.env);
+  const auth = await requireAuth(context, 'orders:cancel');
+  if (!auth.ok) return auth.response;
+  const config = await resolveShopifyConfig(context.env);
   const rawParam = context.params.orderId;
   const orderId = (Array.isArray(rawParam) ? rawParam[0] : rawParam || '').trim();
 

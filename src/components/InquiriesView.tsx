@@ -1,5 +1,5 @@
-import { FormEvent, useMemo, useState } from 'react';
-import { ExternalLink, Plus, Search, Send, X } from 'lucide-react';
+import { FormEvent, useEffect, useMemo, useState } from 'react';
+import { AlertTriangle, ExternalLink, Plus, Search, Send, X } from 'lucide-react';
 import { CS_AGENTS } from '../data/seedData';
 import {
   CannedReply,
@@ -9,8 +9,8 @@ import {
   InquiryTicket,
   Order,
 } from '../types/portal';
-import { filterInquiries, formatDateTime } from '../utils/portalLogic';
-import { InquiryStatusLabel, PriorityLabel } from './StatusText';
+import { calculateSlaState, filterInquiries, formatDateTime } from '../utils/portalLogic';
+import { InquiryStatusLabel, PriorityLabel, SlaStateLabel } from './StatusText';
 
 interface InquiriesViewProps {
   inquiries: InquiryTicket[];
@@ -22,6 +22,7 @@ interface InquiriesViewProps {
     ticketId: string,
     updates: Partial<Pick<InquiryTicket, 'status' | 'priority' | 'assignee'>>
   ) => void;
+  onAutoEscalateOverdue: () => void;
   onSendMessage: (
     ticketId: string,
     role: 'agent' | 'internal',
@@ -57,6 +58,7 @@ export function InquiriesView({
   selectedTicketId,
   onSelectTicket,
   onUpdateTicketMeta,
+  onAutoEscalateOverdue,
   onSendMessage,
   onCreateTicket,
   onOpenOrder,
@@ -64,15 +66,39 @@ export function InquiriesView({
   const [query, setQuery] = useState('');
   const [statusFilter, setStatusFilter] = useState<InquiryStatus | 'All'>('All');
   const [priorityFilter, setPriorityFilter] = useState<InquiryPriority | 'All'>('All');
+  const [breachedOnly, setBreachedOnly] = useState(false);
   const [showNewModal, setShowNewModal] = useState(false);
+  const [nowMs, setNowMs] = useState(() => Date.now());
 
   const [replyText, setReplyText] = useState('');
   const [replyMode, setReplyMode] = useState<'agent' | 'internal'>('agent');
 
-  const filtered = useMemo(
-    () => filterInquiries(inquiries, query, statusFilter, priorityFilter),
-    [inquiries, query, statusFilter, priorityFilter]
+  useEffect(() => {
+    const timer = window.setInterval(() => setNowMs(Date.now()), 60_000);
+    return () => window.clearInterval(timer);
+  }, []);
+
+  const breachedCount = useMemo(
+    () =>
+      inquiries.filter(
+        (t) =>
+          t.status !== 'Resolved' &&
+          t.status !== 'Waiting Customer' &&
+          calculateSlaState(t, nowMs).state === 'Breached'
+      ).length,
+    [inquiries, nowMs]
   );
+
+  const filtered = useMemo(() => {
+    const base = filterInquiries(inquiries, query, statusFilter, priorityFilter);
+    if (!breachedOnly) return base;
+    return base.filter(
+      (t) =>
+        t.status !== 'Resolved' &&
+        t.status !== 'Waiting Customer' &&
+        calculateSlaState(t, nowMs).state === 'Breached'
+    );
+  }, [inquiries, query, statusFilter, priorityFilter, breachedOnly, nowMs]);
 
   const activeTicket = useMemo(() => {
     if (selectedTicketId) {
@@ -81,6 +107,11 @@ export function InquiriesView({
     }
     return filtered[0] || null;
   }, [inquiries, filtered, selectedTicketId]);
+
+  const activeSla = useMemo(
+    () => (activeTicket ? calculateSlaState(activeTicket, nowMs) : null),
+    [activeTicket, nowMs]
+  );
 
   const linkedOrder = useMemo(
     () => (activeTicket?.orderId ? orders.find((o) => o.id === activeTicket.orderId) || null : null),
@@ -106,18 +137,42 @@ export function InquiriesView({
               <button
                 key={st}
                 type="button"
-                onClick={() => setStatusFilter(st)}
+                onClick={() => {
+                  setBreachedOnly(false);
+                  setStatusFilter(st);
+                }}
                 className={`px-3 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap shrink-0 ${
-                  statusFilter === st ? 'bg-white text-slate-900 shadow-sm' : 'text-slate-600 hover:text-slate-900'
+                  !breachedOnly && statusFilter === st
+                    ? 'bg-white text-slate-900 shadow-sm'
+                    : 'text-slate-600 hover:text-slate-900'
                 }`}
               >
                 {st} <span className="text-slate-400 tabular-nums ml-1">{count}</span>
               </button>
             );
           })}
+          <button
+            type="button"
+            onClick={() => setBreachedOnly((prev) => !prev)}
+            className={`px-3 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap shrink-0 ${
+              breachedOnly ? 'bg-white text-rose-700 shadow-sm' : 'text-rose-700 hover:text-rose-800'
+            }`}
+          >
+            SLA Breached <span className="tabular-nums ml-1">{breachedCount}</span>
+          </button>
         </div>
 
-        <div className="flex items-center gap-2">
+        <div className="flex flex-wrap items-center gap-2">
+          {breachedCount > 0 && (
+            <button
+              type="button"
+              onClick={onAutoEscalateOverdue}
+              className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium text-rose-700 bg-rose-50 border border-rose-200 rounded-lg hover:bg-rose-100 transition-colors whitespace-nowrap shrink-0"
+            >
+              <AlertTriangle className="w-3.5 h-3.5" />
+              Auto-escalate overdue
+            </button>
+          )}
           <label htmlFor="ticket-priority-filter" className="sr-only">
             Filter tickets by priority
           </label>
@@ -173,6 +228,7 @@ export function InquiriesView({
             ) : (
               filtered.map((ticket) => {
                 const selected = activeTicket?.id === ticket.id;
+                const sla = calculateSlaState(ticket, nowMs);
                 return (
                   <button
                     key={ticket.id}
@@ -195,6 +251,15 @@ export function InquiriesView({
                       </span>
                       <InquiryStatusLabel status={ticket.status} />
                     </div>
+                    {ticket.status !== 'Resolved' && (
+                      <div className="mt-1 text-[11px]">
+                        {ticket.status === 'Waiting Customer' ? (
+                          <span className="text-slate-500">SLA paused · Waiting customer</span>
+                        ) : (
+                          <SlaStateLabel state={sla.state} text={sla.label} />
+                        )}
+                      </div>
+                    )}
                   </button>
                 );
               })
@@ -213,7 +278,7 @@ export function InquiriesView({
               <div className="p-5 border-b border-slate-200 space-y-3">
                 <div className="flex flex-col sm:flex-row sm:items-start justify-between gap-3">
                   <div>
-                    <div className="flex flex-wrap items-center gap-2 text-xs text-slate-500">
+                    <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-slate-500">
                       <span className="font-mono font-semibold text-slate-800">{activeTicket.id}</span>
                       <span aria-hidden="true">·</span>
                       <span>{activeTicket.category}</span>
@@ -222,6 +287,15 @@ export function InquiriesView({
                       <span aria-hidden="true">·</span>
                       <span>SLA target {activeTicket.slaTargetHours}h</span>
                     </div>
+                    {activeSla && activeTicket.status !== 'Resolved' && (
+                      <div className="mt-1 text-xs">
+                        {activeTicket.status === 'Waiting Customer' ? (
+                          <span className="text-slate-500 font-medium">SLA paused · Waiting customer</span>
+                        ) : (
+                          <SlaStateLabel state={activeSla.state} text={activeSla.label} />
+                        )}
+                      </div>
+                    )}
                     <h2 className="text-base font-semibold text-slate-900 mt-1">
                       {activeTicket.subject}
                     </h2>
