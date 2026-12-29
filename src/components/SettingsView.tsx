@@ -84,7 +84,7 @@ export function SettingsView({
           <p>{shopifyStatus?.message || 'Ready to connect via server-side proxy endpoints.'}</p>
           <p className="text-slate-500 pt-1">
             To enable live bi-directional sync with <span className="font-mono">{STORE_DOMAIN}</span>, set{' '}
-            <span className="font-mono">SHOPIFY_ADMIN_ACCESS_TOKEN</span> in server environment Secrets. All credentials stay strictly server-side.
+            <span className="font-mono">SHOPIFY_ADMIN_ACCESS_TOKEN</span> in Cloudflare Pages Secrets (or server environment Secrets). All credentials stay strictly server-side.
           </p>
         </div>
       </section>

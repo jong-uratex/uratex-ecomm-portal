@@ -1,0 +1,7 @@
+name = "uratex-ecomm-portal"
+compatibility_date = "2025-01-01"
+pages_build_output_dir = "dist"
+
+[vars]
+SHOPIFY_STORE_DOMAIN = "uratex-philippines.myshopify.com"
+SHOPIFY_API_VERSION = "2025-01"

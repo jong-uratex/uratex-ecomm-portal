@@ -1,0 +1,49 @@
+import {
+  CfPagesContext,
+  getShopifyConfig,
+  jsonResponse,
+  shopifyRequest,
+} from '../../_shared/shopify';
+
+export const onRequestGet = async (context: CfPagesContext) => {
+  const config = getShopifyConfig(context.env);
+  if (!config.hasToken) {
+    return jsonResponse({
+      configured: false,
+      connected: false,
+      mode: 'local-workspace',
+      storeDomain: config.storeDomain,
+      apiVersion: config.apiVersion,
+      message:
+        'SHOPIFY_ADMIN_ACCESS_TOKEN is not configured yet. Operating in persistent local workspace mode with full order management and sync-ready endpoints.',
+    });
+  }
+
+  const result = await shopifyRequest(config, '/shop.json');
+  if (!result.ok) {
+    return jsonResponse(
+      {
+        configured: true,
+        connected: false,
+        mode: 'error',
+        storeDomain: config.storeDomain,
+        apiVersion: config.apiVersion,
+        message: result.error || 'Unable to verify Shopify Admin API connection.',
+      },
+      result.status >= 400 && result.status < 600 ? 502 : 500
+    );
+  }
+
+  const shopData = (result.data as { shop?: Record<string, unknown> })?.shop || {};
+  return jsonResponse({
+    configured: true,
+    connected: true,
+    mode: 'live',
+    storeDomain: config.storeDomain,
+    apiVersion: config.apiVersion,
+    shopName: String(shopData.name || 'Uratex Philippines'),
+    currency: String(shopData.currency || 'PHP'),
+    timezone: String(shopData.iana_timezone || 'Asia/Manila'),
+    message: 'Connected to live Shopify Admin API.',
+  });
+};
