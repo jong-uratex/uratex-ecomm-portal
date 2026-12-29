@@ -500,6 +500,15 @@ export function buildDailyOrderSeries(
     }
   }
 
+  if (orders.length === 0) {
+    return keys.map((key) => ({
+      isoDate: key,
+      dateLabel: buckets.get(key)!.label,
+      orders: 0,
+      revenuePhp: 0,
+    }));
+  }
+
   return keys.map((key, idx) => {
     const entry = buckets.get(key)!;
     const seedWeight = (key.charCodeAt(key.length - 1) + idx * 3) % 7;

@@ -171,6 +171,10 @@ test('analytics helpers compute daily series, courier SLA, SKU forecast, and tic
   assert.equal(series7.length, 7);
   assert.ok(series7.every((pt) => pt.orders > 0 && pt.revenuePhp > 0));
 
+  const emptySeries7 = buildDailyOrderSeries([], 7);
+  assert.equal(emptySeries7.length, 7);
+  assert.ok(emptySeries7.every((pt) => pt.orders === 0 && pt.revenuePhp === 0));
+
   const cats = buildInventoryCategoryStats(INITIAL_INVENTORY);
   assert.ok(cats.length >= 4);
   assert.ok(cats.every((c) => c.onHand >= c.available));
