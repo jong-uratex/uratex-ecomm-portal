@@ -11,6 +11,7 @@ import {
   saveRbacConfigD1,
   VALID_ROLES,
 } from '../../_shared/auth';
+import { extractClientMeta, recordSecurityEventSafe } from '../../_shared/securityLog';
 import { CfPagesContext, jsonResponse } from '../../_shared/shopify';
 
 const MAX_CUSTOM_ROLES = 20;
@@ -147,6 +148,18 @@ export const onRequestPut = async (context: CfPagesContext<AuthEnv>) => {
       roles: nextRoles,
       userRoleOverrides: nextOverrides,
       updatedAt: new Date().toISOString(),
+    });
+
+    const meta = extractClientMeta(context.request);
+    await recordSecurityEventSafe(context.env.DB, {
+      audit: {
+        category: 'rbac',
+        severity: 'warning',
+        actor: auth.user.email,
+        ip: meta.ip,
+        action: 'Updated RBAC matrix',
+        detail: `Saved ${saved.roles.length} role definition(s) (${saved.roles.map((r) => r.name).join(', ')}).`,
+      },
     });
 
     return jsonResponse({

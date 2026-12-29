@@ -10,6 +10,7 @@ import {
   PackageSearch,
   RotateCcw,
   Settings,
+  ShieldAlert,
   ShoppingBag,
   UserCog,
   Users,
@@ -50,6 +51,7 @@ const NAV_ITEMS: Array<{ id: PortalView; label: string; icon: typeof LayoutDashb
   { id: 'inventory', label: 'Inventory', icon: Boxes },
   { id: 'analytics', label: 'Analytics', icon: BarChart3 },
   { id: 'users', label: 'Users', icon: UserCog },
+  { id: 'security', label: 'Security', icon: ShieldAlert },
   { id: 'settings', label: 'Settings', icon: Settings },
 ];
 
@@ -89,6 +91,10 @@ const VIEW_TITLES: Record<PortalView, { title: string; subtitle: string }> = {
   users: {
     title: 'User management',
     subtitle: 'Manage portal accounts, RBAC roles, and access permissions',
+  },
+  security: {
+    title: 'Security tools',
+    subtitle: 'Live Traffic monitor, IP firewall blocklist, and D1 security audit log',
   },
   settings: {
     title: 'Settings & Shopify token',

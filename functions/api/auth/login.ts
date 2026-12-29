@@ -10,6 +10,11 @@ import {
   toPublicUser,
   verifyPassword,
 } from '../../_shared/auth';
+import {
+  extractClientMeta,
+  isIpBlockedD1,
+  recordSecurityEventSafe,
+} from '../../_shared/securityLog';
 import { CfPagesContext, jsonResponse } from '../../_shared/shopify';
 
 function timingSafeTextEqual(a: string, b: string): boolean {
@@ -29,6 +34,41 @@ export const onRequestPost = async (context: CfPagesContext<AuthEnv>) => {
       { error: 'Cloudflare D1 binding (DB) is required for sign-in. Apply migrations/0003_auth_rbac.sql.' },
       503
     );
+  }
+
+  const meta = extractClientMeta(context.request);
+
+  // Enforce IP blocklist stored in Cloudflare D1
+  try {
+    const blocked = await isIpBlockedD1(context.env.DB, meta.ip);
+    if (blocked) {
+      await recordSecurityEventSafe(context.env.DB, {
+        traffic: {
+          type: 'blocked_ip',
+          ip: meta.ip,
+          country: meta.country,
+          city: meta.city,
+          method: meta.method,
+          path: meta.path,
+          status: 403,
+          actor: 'blocked',
+          message: `Blocked sign-in attempt from ${meta.ip} (${blocked.reason}).`,
+          userAgent: meta.userAgent,
+          referer: meta.referer,
+        },
+        audit: {
+          category: 'firewall',
+          severity: 'warning',
+          actor: meta.ip,
+          ip: meta.ip,
+          action: 'Blocked login attempt',
+          detail: `Denied access from blocked IP ${meta.ip}: ${blocked.reason}`,
+        },
+      });
+      return jsonResponse({ error: 'Access from this IP address has been blocked.' }, 403);
+    }
+  } catch {
+    // Continue if blocklist lookup is temporarily unavailable
   }
 
   let body: { email?: unknown; password?: unknown } = {};
@@ -81,9 +121,55 @@ export const onRequestPost = async (context: CfPagesContext<AuthEnv>) => {
     }
 
     if (!user || !valid) {
+      await recordSecurityEventSafe(context.env.DB, {
+        traffic: {
+          type: 'login_failed',
+          ip: meta.ip,
+          country: meta.country,
+          city: meta.city,
+          method: meta.method,
+          path: meta.path,
+          status: 401,
+          actor: email,
+          message: `Attempted a failed login using "${email}".`,
+          userAgent: meta.userAgent,
+          referer: meta.referer,
+        },
+        audit: {
+          category: 'auth',
+          severity: 'warning',
+          actor: email,
+          ip: meta.ip,
+          action: 'Failed login attempt',
+          detail: `Invalid credentials submitted for ${email}.`,
+        },
+      });
       return jsonResponse({ error: 'Invalid email address or password.' }, 401);
     }
     if (!user.isActive) {
+      await recordSecurityEventSafe(context.env.DB, {
+        traffic: {
+          type: 'login_blocked',
+          ip: meta.ip,
+          country: meta.country,
+          city: meta.city,
+          method: meta.method,
+          path: meta.path,
+          status: 403,
+          actor: email,
+          message: `Deactivated account "${email}" attempted to sign in.`,
+          userAgent: meta.userAgent,
+          referer: meta.referer,
+        },
+        audit: {
+          category: 'auth',
+          severity: 'warning',
+          actor: email,
+          ip: meta.ip,
+          action: 'Blocked deactivated account login',
+          detail: `Deactivated user ${email} attempted to sign in.`,
+        },
+      });
       return jsonResponse({ error: 'This account has been deactivated. Contact your administrator.' }, 403);
     }
 
@@ -96,6 +182,31 @@ export const onRequestPost = async (context: CfPagesContext<AuthEnv>) => {
     const updatedUser = { ...user, lastLoginAt: nowIso, updatedAt: nowIso };
     const rbacConfig = await readRbacConfigD1(context.env.DB);
     const publicUser = toPublicUser(updatedUser, rbacConfig);
+
+    await recordSecurityEventSafe(context.env.DB, {
+      traffic: {
+        type: 'login_success',
+        ip: meta.ip,
+        country: meta.country,
+        city: meta.city,
+        method: meta.method,
+        path: meta.path,
+        status: 200,
+        actor: publicUser.email,
+        message: `Logged in successfully as "${publicUser.fullName}".`,
+        userAgent: meta.userAgent,
+        referer: meta.referer,
+      },
+      audit: {
+        category: 'auth',
+        severity: 'info',
+        actor: publicUser.email,
+        ip: meta.ip,
+        action: 'Signed in',
+        detail: `${publicUser.fullName} (${publicUser.roleName || publicUser.role}) signed in successfully.`,
+      },
+    });
+
     return jsonResponse({
       token: session.token,
       expiresAt: session.expiresAt,

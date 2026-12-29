@@ -1,4 +1,4 @@
-import { FormEvent, useMemo, useState } from 'react';
+import { FormEvent, useEffect, useMemo, useState } from 'react';
 import { Search, X } from 'lucide-react';
 import { CS_AGENTS } from '../data/seedData';
 import {
@@ -26,6 +26,10 @@ interface CustomersViewProps {
   onOpenTicket: (ticketId: string) => void;
 }
 
+function getCustomerKey(email: string, name: string): string {
+  return email.trim().toLowerCase() || name.trim().toLowerCase();
+}
+
 export function CustomersView({
   orders,
   inquiries,
@@ -37,7 +41,7 @@ export function CustomersView({
 }: CustomersViewProps) {
   const [query, setQuery] = useState('');
   const [filterMode, setFilterMode] = useState<'all' | 'vip' | 'repeat'>('all');
-  const [selectedEmail, setSelectedEmail] = useState<string | null>(null);
+  const [selectedKey, setSelectedKey] = useState<string | null>(null);
 
   const directory = useMemo(
     () => buildCustomerDirectory(orders, inquiries, rmaClaims, customerNotes),
@@ -59,10 +63,10 @@ export function CustomersView({
     });
   }, [directory, query, filterMode]);
 
-  const selectedCustomer = useMemo(
-    () => directory.find((c) => c.email.toLowerCase() === (selectedEmail || '').toLowerCase()) || null,
-    [directory, selectedEmail]
-  );
+  const selectedCustomer = useMemo(() => {
+    if (!selectedKey) return null;
+    return directory.find((c) => getCustomerKey(c.email, c.name) === selectedKey) || null;
+  }, [directory, selectedKey]);
 
   return (
     <div className="space-y-5">
@@ -126,12 +130,14 @@ export function CustomersView({
                   </td>
                 </tr>
               ) : (
-                filtered.map((cust) => (
-                  <tr key={cust.email || cust.name} className="hover:bg-slate-50 transition-colors">
+                filtered.map((cust) => {
+                  const custKey = getCustomerKey(cust.email, cust.name);
+                  return (
+                  <tr key={custKey} className="hover:bg-slate-50 transition-colors">
                     <td className="px-5 py-3 whitespace-nowrap">
                       <button
                         type="button"
-                        onClick={() => setSelectedEmail(cust.email)}
+                        onClick={() => setSelectedKey(custKey)}
                         className="font-medium text-slate-900 hover:text-[#0B3B8C] hover:underline"
                       >
                         {cust.name}
@@ -160,14 +166,15 @@ export function CustomersView({
                     <td className="px-5 py-3 text-right whitespace-nowrap">
                       <button
                         type="button"
-                        onClick={() => setSelectedEmail(cust.email)}
+                        onClick={() => setSelectedKey(custKey)}
                         className="text-xs font-medium text-[#0B3B8C] hover:underline"
                       >
                         View profile
                       </button>
                     </td>
                   </tr>
-                ))
+                  );
+                })
               )}
             </tbody>
           </table>
@@ -177,8 +184,14 @@ export function CustomersView({
       {selectedCustomer && (
         <CustomerProfileDrawer
           profile={selectedCustomer}
-          onClose={() => setSelectedEmail(null)}
-          onAddNote={(body) => onAddCustomerNote(selectedCustomer.email, CS_AGENTS[0], body)}
+          onClose={() => setSelectedKey(null)}
+          onAddNote={(body) =>
+            onAddCustomerNote(
+              selectedCustomer.email.trim() || selectedCustomer.name.trim(),
+              CS_AGENTS[0],
+              body
+            )
+          }
           onOpenOrder={onOpenOrder}
           onOpenTicket={onOpenTicket}
         />
@@ -201,6 +214,16 @@ function CustomerProfileDrawer({
   onOpenTicket: (ticketId: string) => void;
 }) {
   const [noteBody, setNoteBody] = useState('');
+
+  useEffect(() => {
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') {
+        onClose();
+      }
+    };
+    window.addEventListener('keydown', handleKeyDown);
+    return () => window.removeEventListener('keydown', handleKeyDown);
+  }, [onClose]);
 
   const handleSubmit = (e: FormEvent) => {
     e.preventDefault();

@@ -41,11 +41,32 @@ export async function fetchShopifyStatus(): Promise<ShopifyStatusResponse> {
   }
 }
 
+export interface WorkspaceTableCounts {
+  ordersCount: number;
+  inventoryCount: number;
+  ticketsCount: number;
+  rmaCount: number;
+  transfersCount: number;
+  auditsCount: number;
+}
+
+export interface WorkspaceDirtyPayload {
+  full?: boolean;
+  orderIds?: string[];
+  skus?: string[];
+  ticketIds?: string[];
+  rmaIds?: string[];
+  transferIds?: string[];
+  auditIds?: string[];
+}
+
 export async function fetchWorkspaceD1(): Promise<{
   d1Bound: boolean;
   updatedAt?: string;
   state: Partial<PortalState> | null;
   webhookEvents: WebhookEventSummary[];
+  tableCounts?: WorkspaceTableCounts;
+  needsTableBackfill?: boolean;
   error?: string;
 }> {
   try {
@@ -55,6 +76,8 @@ export async function fetchWorkspaceD1(): Promise<{
       updatedAt?: string;
       error?: string;
       state?: Partial<PortalState> | null;
+      tableCounts?: WorkspaceTableCounts;
+      needsTableBackfill?: boolean;
       webhookEvents?: Array<{
         id: string;
         topic: string;
@@ -91,6 +114,8 @@ export async function fetchWorkspaceD1(): Promise<{
       updatedAt: data.updatedAt,
       state: data.state ?? null,
       webhookEvents: events,
+      tableCounts: data.tableCounts,
+      needsTableBackfill: Boolean(data.needsTableBackfill),
     };
   } catch (err) {
     return {
@@ -102,19 +127,23 @@ export async function fetchWorkspaceD1(): Promise<{
   }
 }
 
-export async function saveWorkspaceD1(state: PortalState): Promise<{
+export async function saveWorkspaceD1(
+  state: PortalState,
+  dirty?: WorkspaceDirtyPayload
+): Promise<{
   d1Bound: boolean;
   saved: boolean;
   updatedAt?: string;
   savedOrdersCount?: number;
   savedInventoryCount?: number;
+  tableCounts?: WorkspaceTableCounts;
   error?: string;
 }> {
   try {
     const res = await authFetch('/api/workspace', {
       method: 'PUT',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ state }),
+      body: JSON.stringify(dirty ? { state, dirty } : { state }),
     });
     const data = await readJsonSafe<{
       d1Bound?: boolean;
@@ -122,6 +151,7 @@ export async function saveWorkspaceD1(state: PortalState): Promise<{
       updatedAt?: string;
       savedOrdersCount?: number;
       savedInventoryCount?: number;
+      tableCounts?: WorkspaceTableCounts;
       error?: string;
     }>(res);
     if (!data) {
@@ -144,6 +174,7 @@ export async function saveWorkspaceD1(state: PortalState): Promise<{
       updatedAt: data.updatedAt,
       savedOrdersCount: data.savedOrdersCount,
       savedInventoryCount: data.savedInventoryCount,
+      tableCounts: data.tableCounts,
     };
   } catch (err) {
     return {

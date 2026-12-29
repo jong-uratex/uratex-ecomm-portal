@@ -9,6 +9,7 @@ import { LoginView } from './components/LoginView';
 import { OrdersView } from './components/OrdersView';
 import { OverviewView } from './components/OverviewView';
 import { RmaView } from './components/RmaView';
+import { SecurityView } from './components/SecurityView';
 import { SettingsView } from './components/SettingsView';
 import { TrackingView } from './components/TrackingView';
 import { UsersView } from './components/UsersView';
@@ -55,7 +56,35 @@ import {
   saveShopifyCredentials,
   saveWorkspaceD1,
   syncAllShopifyData,
+  WorkspaceDirtyPayload,
 } from './utils/shopifyApi';
+
+function diffIdsByRef<T>(prevList: T[], nextList: T[], getId: (item: T) => string): string[] {
+  const prevById = new Map<string, T>();
+  for (const item of prevList) {
+    prevById.set(getId(item), item);
+  }
+  const changed: string[] = [];
+  for (const item of nextList) {
+    const id = getId(item);
+    if (prevById.get(id) !== item) {
+      changed.push(id);
+    }
+  }
+  return changed;
+}
+
+function diffWorkspaceDirty(prev: PortalState | null, next: PortalState): WorkspaceDirtyPayload {
+  if (!prev) return { full: true };
+  return {
+    orderIds: diffIdsByRef(prev.orders, next.orders, (o) => o.id),
+    skus: diffIdsByRef(prev.inventory, next.inventory, (i) => i.sku),
+    ticketIds: diffIdsByRef(prev.inquiries, next.inquiries, (t) => t.id),
+    rmaIds: diffIdsByRef(prev.rmaClaims, next.rmaClaims, (r) => r.id),
+    transferIds: diffIdsByRef(prev.stockTransfers, next.stockTransfers, (t) => t.id),
+    auditIds: diffIdsByRef(prev.auditSessions, next.auditSessions, (a) => a.id),
+  };
+}
 import {
   addSampleData,
   countSampleData,
@@ -174,6 +203,22 @@ export default function App() {
         setPortalState(hydrated);
         setD1SaveStatus('saved');
         setD1SaveError(null);
+
+        // Automatically backfill relational D1 SQL tables (orders, inventory_items, etc.) if empty/mismatched
+        if (ws.needsTableBackfill && hasPermission(currentUser, 'workspace:write')) {
+          void (async () => {
+            setD1SaveStatus('saving');
+            const backfillRes = await saveWorkspaceD1(hydrated, { full: true });
+            if (!active) return;
+            if (backfillRes.saved) {
+              setD1SaveStatus('saved');
+              setD1SaveError(null);
+            } else if (backfillRes.d1Bound) {
+              setD1SaveStatus('error');
+              setD1SaveError(backfillRes.error || 'Failed to backfill Cloudflare D1 SQL tables.');
+            }
+          })();
+        }
       }
       d1HydratedRef.current = true;
     })();
@@ -205,11 +250,13 @@ export default function App() {
     if (!currentUser || !d1Bound || !d1HydratedRef.current) return;
     if (!hasPermission(currentUser, 'workspace:write')) return;
     if (lastSavedStateRef.current === portalState) return;
+    const prevSnapshot = lastSavedStateRef.current;
     const targetState = portalState;
+    const dirty = diffWorkspaceDirty(prevSnapshot, targetState);
     const timer = window.setTimeout(() => {
       void (async () => {
         setD1SaveStatus('saving');
-        const res = await saveWorkspaceD1(targetState);
+        const res = await saveWorkspaceD1(targetState, dirty);
         if (res.saved) {
           lastSavedStateRef.current = targetState;
           setD1SaveStatus('saved');
@@ -353,7 +400,7 @@ export default function App() {
       if (d1Bound && currentUser && hasPermission(currentUser, 'workspace:write')) {
         setSyncProgressLabel('Saving to D1...');
         setD1SaveStatus('saving');
-        const saveRes = await saveWorkspaceD1(nextState);
+        const saveRes = await saveWorkspaceD1(nextState, { full: true });
         if (saveRes.saved) {
           lastSavedStateRef.current = nextState;
           setD1SaveStatus('saved');
@@ -1291,6 +1338,10 @@ export default function App() {
             onRbacUpdated={() => void handleRbacUpdated()}
           />
         )}
+
+      {activeView === 'security' && hasPermission(currentUser, 'users:manage') && (
+        <SecurityView onNotify={notify} />
+      )}
 
       {activeView === 'settings' && hasPermission(currentUser, 'settings:view') && (
         <SettingsView

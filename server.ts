@@ -24,6 +24,16 @@ import {
   verifyShopifyHmac,
 } from './functions/_shared/shopify';
 import {
+  BlockedIpEntry,
+  isValidIpAddress,
+  MAX_AUDIT_ENTRIES,
+  MAX_TRAFFIC_ENTRIES,
+  prependBounded,
+  SecurityAuditEntry,
+  SecuritySettings,
+  TrafficHit,
+} from './functions/_shared/securityLog';
+import {
   createDefaultRbacConfig,
   DEFAULT_ADMIN_SEED,
   enforceAdminLockedPermissions,
@@ -455,6 +465,141 @@ function createApp() {
     };
 
     res.json({ config: memoryRbacConfig, message: 'RBAC roles and permissions saved.' });
+  });
+
+  let memoryTraffic: TrafficHit[] = [];
+  let memoryAuditLog: SecurityAuditEntry[] = [];
+  let memoryBlockedIps: BlockedIpEntry[] = [];
+  let memorySecuritySettings: SecuritySettings = {
+    loggingMode: 'security_only',
+    updatedAt: '',
+    updatedBy: 'system',
+  };
+
+  app.get('/api/security', async (req: Request, res: Response) => {
+    const auth = await requireExpressAuth(req, res, 'users:manage');
+    if (!auth) return;
+    res.json({
+      d1Bound: false,
+      traffic: memoryTraffic,
+      auditLog: memoryAuditLog,
+      blockedIps: memoryBlockedIps,
+      settings: memorySecuritySettings,
+    });
+  });
+
+  app.post('/api/security', async (req: Request, res: Response) => {
+    const auth = await requireExpressAuth(req, res, 'users:manage');
+    if (!auth) return;
+    const body = (req.body && typeof req.body === 'object' ? req.body : {}) as {
+      action?: unknown;
+      ip?: unknown;
+      reason?: unknown;
+      loggingMode?: unknown;
+    };
+    const action = typeof body.action === 'string' ? body.action : '';
+    const nowIso = new Date().toISOString();
+    const actorIp = String(req.headers['x-forwarded-for'] || req.ip || '127.0.0.1')
+      .split(',')[0]
+      .trim();
+
+    if (action === 'block_ip') {
+      const ip = typeof body.ip === 'string' ? body.ip.trim() : '';
+      if (!isValidIpAddress(ip)) {
+        res.status(400).json({ error: 'Please provide a valid IPv4 or IPv6 address.' });
+        return;
+      }
+      const reason = typeof body.reason === 'string' ? body.reason.trim().slice(0, 180) : '';
+      memoryBlockedIps = prependBounded(
+        memoryBlockedIps.filter((b) => b.ip !== ip),
+        { ip, reason: reason || 'Manually blocked', blockedBy: auth.user.email, blockedAt: nowIso },
+        200
+      );
+      memoryAuditLog = prependBounded(
+        memoryAuditLog,
+        {
+          id: `aud-${Date.now()}`,
+          timestamp: nowIso,
+          category: 'firewall',
+          severity: 'warning',
+          actor: auth.user.email,
+          ip: actorIp,
+          action: 'Blocked IP address',
+          detail: `Blocked ${ip} (${reason || 'manual block'}).`,
+        },
+        MAX_AUDIT_ENTRIES
+      );
+      res.json({ ok: true, blockedIps: memoryBlockedIps, auditLog: memoryAuditLog });
+      return;
+    }
+
+    if (action === 'unblock_ip') {
+      const ip = typeof body.ip === 'string' ? body.ip.trim() : '';
+      if (!isValidIpAddress(ip)) {
+        res.status(400).json({ error: 'Please provide a valid IPv4 or IPv6 address.' });
+        return;
+      }
+      memoryBlockedIps = memoryBlockedIps.filter((b) => b.ip !== ip);
+      memoryAuditLog = prependBounded(
+        memoryAuditLog,
+        {
+          id: `aud-${Date.now()}`,
+          timestamp: nowIso,
+          category: 'firewall',
+          severity: 'info',
+          actor: auth.user.email,
+          ip: actorIp,
+          action: 'Unblocked IP address',
+          detail: `Removed block for ${ip}.`,
+        },
+        MAX_AUDIT_ENTRIES
+      );
+      res.json({ ok: true, blockedIps: memoryBlockedIps, auditLog: memoryAuditLog });
+      return;
+    }
+
+    if (action === 'update_settings') {
+      const mode = body.loggingMode === 'all' ? 'all' : 'security_only';
+      memorySecuritySettings = { loggingMode: mode, updatedAt: nowIso, updatedBy: auth.user.email };
+      memoryAuditLog = prependBounded(
+        memoryAuditLog,
+        {
+          id: `aud-${Date.now()}`,
+          timestamp: nowIso,
+          category: 'security',
+          severity: 'info',
+          actor: auth.user.email,
+          ip: actorIp,
+          action: 'Updated traffic logging mode',
+          detail: `Set logging mode to ${mode === 'all' ? 'All requests' : 'Security-related traffic only'}.`,
+        },
+        MAX_AUDIT_ENTRIES
+      );
+      res.json({ ok: true, settings: memorySecuritySettings, auditLog: memoryAuditLog });
+      return;
+    }
+
+    if (action === 'clear_traffic') {
+      memoryTraffic = memoryTraffic.slice(0, 0).slice(0, MAX_TRAFFIC_ENTRIES);
+      memoryAuditLog = prependBounded(
+        memoryAuditLog,
+        {
+          id: `aud-${Date.now()}`,
+          timestamp: nowIso,
+          category: 'security',
+          severity: 'warning',
+          actor: auth.user.email,
+          ip: actorIp,
+          action: 'Cleared Live Traffic feed',
+          detail: 'Cleared stored live traffic log rows.',
+        },
+        MAX_AUDIT_ENTRIES
+      );
+      res.json({ ok: true, traffic: memoryTraffic, auditLog: memoryAuditLog });
+      return;
+    }
+
+    res.status(400).json({ error: 'Unsupported security action.' });
   });
 
   app.get('/api/users', async (req: Request, res: Response) => {

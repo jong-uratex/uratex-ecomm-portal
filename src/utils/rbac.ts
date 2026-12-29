@@ -313,6 +313,9 @@ export function canAccessView(
   if (view === 'users') {
     return hasPermission(subject, 'users:manage') || hasPermission(subject, 'roles:manage');
   }
+  if (view === 'security') {
+    return hasPermission(subject, 'users:manage');
+  }
   if (view === 'settings') return hasPermission(subject, 'settings:view');
   return true;
 }

@@ -8,6 +8,7 @@ export type PortalView =
   | 'inventory'
   | 'analytics'
   | 'users'
+  | 'security'
   | 'settings';
 
 export type OrderStatus =
