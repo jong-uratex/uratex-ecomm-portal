@@ -19,7 +19,7 @@ export const onRequestPost = async (context: CfPagesContext) => {
       ordersCount: 0,
       productsCount: 0,
       message:
-        'Workspace verified locally. Add SHOPIFY_ADMIN_ACCESS_TOKEN in Cloudflare Pages Secrets to pull live orders and inventory from uratex-philippines.myshopify.com.',
+        'No Shopify Admin API access token is stored yet. Generate one in Settings after installing the app on your store.',
     });
   }
 
@@ -28,18 +28,24 @@ export const onRequestPost = async (context: CfPagesContext) => {
     shopifyRequest(config, '/products.json?limit=50'),
   ]);
 
-  if (!ordersRes.ok || !productsRes.ok) {
+  if (!ordersRes.ok) {
     return jsonResponse(
       {
         live: false,
-        error: ordersRes.error || productsRes.error || 'Shopify sync failed.',
+        error: ordersRes.error || 'Shopify orders sync failed.',
       },
-      502
+      ordersRes.status >= 400 && ordersRes.status < 500 ? ordersRes.status : 502
     );
   }
 
   const rawOrders = (ordersRes.data as { orders?: Record<string, unknown>[] })?.orders || [];
-  const rawProducts = (productsRes.data as { products?: Record<string, unknown>[] })?.products || [];
+  const rawProducts = productsRes.ok
+    ? (productsRes.data as { products?: Record<string, unknown>[] })?.products || []
+    : [];
+
+  const message = productsRes.ok
+    ? `Synced ${rawOrders.length} orders and ${rawProducts.length} products from ${config.storeDomain}.`
+    : `Synced ${rawOrders.length} orders from ${config.storeDomain} (products skipped: ${productsRes.error || 'missing read_products scope'}).`;
 
   return jsonResponse({
     live: true,
@@ -48,6 +54,6 @@ export const onRequestPost = async (context: CfPagesContext) => {
     ordersCount: rawOrders.length,
     productsCount: rawProducts.length,
     orders: rawOrders.map((o) => normalizeShopifyOrder(o)),
-    message: `Synced ${rawOrders.length} orders and ${rawProducts.length} products from ${config.storeDomain}.`,
+    message,
   });
 };

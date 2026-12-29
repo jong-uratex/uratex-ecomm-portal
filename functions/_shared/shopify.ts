@@ -464,11 +464,23 @@ export async function shopifyRequest(
     }
 
     if (!response.ok) {
+      let detail = '';
+      if (parsed && typeof parsed === 'object' && 'errors' in parsed) {
+        const rawErr = (parsed as { errors?: unknown }).errors;
+        if (typeof rawErr === 'string') {
+          detail = rawErr;
+        } else if (rawErr && typeof rawErr === 'object') {
+          detail = JSON.stringify(rawErr);
+        }
+      }
+      const cleanDetail = detail.replace(/[\r\n\t]+/g, ' ').trim().slice(0, 220);
       return {
         ok: false,
         status: response.status,
         data: parsed,
-        error: `Shopify API returned HTTP ${response.status}`,
+        error: cleanDetail
+          ? `Shopify API returned HTTP ${response.status}: ${cleanDetail}`
+          : `Shopify API returned HTTP ${response.status}`,
       };
     }
 
