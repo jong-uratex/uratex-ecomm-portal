@@ -1,0 +1,25 @@
+name: Renew Shopify Access Token (11 PM Manila)
+
+on:
+  schedule:
+    # 15:00 UTC every day === 11:00 PM Manila Time (UTC+8, no daylight saving time)
+    - cron: '0 15 * * *'
+  workflow_dispatch:
+
+jobs:
+  renew:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Call portal token renewal endpoint
+        env:
+          PORTAL_URL: ${{ secrets.PORTAL_URL || 'https://uratex-ecomm.pages.dev' }}
+          TOKEN_RENEW_CRON_SECRET: ${{ secrets.TOKEN_RENEW_CRON_SECRET }}
+        run: |
+          if [ -z "$TOKEN_RENEW_CRON_SECRET" ]; then
+            echo "TOKEN_RENEW_CRON_SECRET secret is not set in GitHub repository secrets."
+            exit 1
+          fi
+          curl --fail-with-body -sS -X POST \
+            -H "Authorization: Bearer $TOKEN_RENEW_CRON_SECRET" \
+            -H "Content-Type: application/json" \
+            "${PORTAL_URL%/}/api/shopify/credentials/renew"

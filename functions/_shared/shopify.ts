@@ -1,3 +1,11 @@
+import {
+  decryptStoredShopifyRefreshToken,
+  readRefreshTokenRecordD1,
+  recordRefreshCompletedD1,
+  requestShopifyRefreshTokenGrant,
+} from './refreshToken';
+import { shouldAutoRenewShopifyToken } from './tokenSchedule';
+
 export interface D1PreparedStatement {
   bind(...values: unknown[]): D1PreparedStatement;
   first<T = Record<string, unknown>>(colName?: string): Promise<T | null>;
@@ -18,6 +26,7 @@ export interface ShopifyEnv {
   SHOPIFY_API_VERSION?: string;
   SHOPIFY_WEBHOOK_SECRET?: string;
   TOKEN_ENCRYPTION_KEY?: string;
+  TOKEN_RENEW_CRON_SECRET?: string;
   DB?: D1Database;
 }
 
@@ -326,11 +335,131 @@ export async function saveCredentialsToD1(
     .run();
 }
 
+export async function renewStoredShopifyToken(env: ShopifyEnv): Promise<
+  | { ok: true; creds: StoredShopifyCredentials; renewedAt: string; grantUsed: 'refresh_token' | 'client_credentials' }
+  | { ok: false; status: number; error: string }
+> {
+  if (!env.DB) {
+    return { ok: false, status: 503, error: 'Cloudflare D1 binding (DB) is required.' };
+  }
+
+  let stored: StoredShopifyCredentials | null = null;
+  try {
+    stored = await readCredentialsFromD1(env);
+  } catch (err) {
+    return {
+      ok: false,
+      status: 500,
+      error:
+        err instanceof Error
+          ? err.message
+          : 'Unable to read stored credentials from Cloudflare D1.',
+    };
+  }
+
+  const storeUrl =
+    stored?.storeUrl || normalizeStoreDomain(env.SHOPIFY_STORE_DOMAIN || '') || '';
+  const clientId = (stored?.clientId || env.SHOPIFY_CLIENT_ID || '').trim();
+  const clientSecret = (stored?.clientSecret || env.SHOPIFY_CLIENT_SECRET || '').trim();
+  const apiVersion =
+    stored?.apiVersion ||
+    (SAFE_API_VERSION_REGEX.test((env.SHOPIFY_API_VERSION || '').trim())
+      ? (env.SHOPIFY_API_VERSION || '').trim()
+      : '2025-01');
+
+  if (!storeUrl || !clientId || !clientSecret) {
+    return {
+      ok: false,
+      status: 400,
+      error:
+        'Missing complete Shopify credentials (store_url, client_id, client_secret) in D1.',
+    };
+  }
+
+  const existingRefresh = await readRefreshTokenRecordD1(env.DB);
+  let grantUsed: 'refresh_token' | 'client_credentials' = 'client_credentials';
+  let tokenResult:
+    | { ok: true; accessToken: string; refreshToken?: string; scope: string; expiresIn: number | null; expiresAt: string | null }
+    | { ok: false; status: number; error: string };
+
+  // Prefer Shopify's refresh_token grant if Shopify issued one; otherwise fall back to client_credentials
+  const decryptedShopifyRt = await decryptStoredShopifyRefreshToken(env, existingRefresh);
+  if (decryptedShopifyRt) {
+    const rtResult = await requestShopifyRefreshTokenGrant({
+      storeUrl,
+      clientId,
+      clientSecret,
+      refreshToken: decryptedShopifyRt,
+    });
+    if (rtResult.ok) {
+      grantUsed = 'refresh_token';
+      tokenResult = rtResult;
+    } else {
+      tokenResult = await requestShopifyClientCredentialsToken({
+        storeUrl,
+        clientId,
+        clientSecret,
+      });
+    }
+  } else {
+    tokenResult = await requestShopifyClientCredentialsToken({
+      storeUrl,
+      clientId,
+      clientSecret,
+    });
+  }
+
+  if (!tokenResult.ok) {
+    return tokenResult;
+  }
+
+  const nowIso = new Date().toISOString();
+  const updated: StoredShopifyCredentials = {
+    storeUrl,
+    apiVersion,
+    clientId,
+    clientSecret,
+    accessToken: tokenResult.accessToken,
+    tokenScope: tokenResult.scope,
+    tokenExpiresIn: tokenResult.expiresIn,
+    tokenExpiresAt: tokenResult.expiresAt,
+    tokenGeneratedAt: nowIso,
+    updatedAt: nowIso,
+  };
+
+  try {
+    await saveCredentialsToD1(env, updated);
+    await recordRefreshCompletedD1(env, existingRefresh, {
+      shopifyRefreshToken: tokenResult.refreshToken,
+      nowIso,
+    });
+  } catch (err) {
+    return {
+      ok: false,
+      status: 500,
+      error:
+        err instanceof Error
+          ? err.message
+          : 'Token was renewed, but saving it to Cloudflare D1 failed.',
+    };
+  }
+
+  return { ok: true, creds: updated, renewedAt: nowIso, grantUsed };
+}
+
 export async function resolveShopifyConfig(env: ShopifyEnv): Promise<ShopifyConfig> {
   const base = getShopifyConfig(env);
   try {
-    const dbCreds = await readCredentialsFromD1(env);
+    let dbCreds = await readCredentialsFromD1(env);
     if (dbCreds) {
+      // Automatically renew if expiring soon or past the daily 11:00 PM Manila Time window
+      const check = shouldAutoRenewShopifyToken(dbCreds);
+      if (check.renew && env.DB) {
+        const renewed = await renewStoredShopifyToken(env);
+        if (renewed.ok) {
+          dbCreds = renewed.creds;
+        }
+      }
       const token = dbCreds.accessToken.trim() || base.accessToken;
       return {
         storeDomain: dbCreds.storeUrl || base.storeDomain,
@@ -351,7 +480,14 @@ export async function requestShopifyClientCredentialsToken(params: {
   clientId: string;
   clientSecret: string;
 }): Promise<
-  | { ok: true; accessToken: string; scope: string; expiresIn: number | null; expiresAt: string | null }
+  | {
+      ok: true;
+      accessToken: string;
+      refreshToken?: string;
+      scope: string;
+      expiresIn: number | null;
+      expiresAt: string | null;
+    }
   | { ok: false; status: number; error: string }
 > {
   const safeDomain = normalizeStoreDomain(params.storeUrl);
@@ -421,12 +557,16 @@ export async function requestShopifyClientCredentialsToken(params: {
       };
     }
 
+    const refreshToken =
+      typeof parsed.refresh_token === 'string' && parsed.refresh_token.trim()
+        ? parsed.refresh_token.trim()
+        : undefined;
     const scope = typeof parsed.scope === 'string' ? parsed.scope.trim() : '';
     const rawExpires = Number(parsed.expires_in);
     const expiresIn = Number.isFinite(rawExpires) && rawExpires > 0 ? Math.round(rawExpires) : null;
     const expiresAt = expiresIn ? new Date(Date.now() + expiresIn * 1000).toISOString() : null;
 
-    return { ok: true, accessToken, scope, expiresIn, expiresAt };
+    return { ok: true, accessToken, refreshToken, scope, expiresIn, expiresAt };
   } catch (err) {
     return {
       ok: false,
@@ -562,19 +702,97 @@ export async function verifyShopifyHmac(
   }
 }
 
+function stripHtmlText(input: string): string {
+  return input
+    .replace(/<[^>]*>/g, ' ')
+    .replace(/&nbsp;/gi, ' ')
+    .replace(/&amp;/gi, '&')
+    .replace(/&lt;/gi, '<')
+    .replace(/&gt;/gi, '>')
+    .replace(/&quot;/gi, '"')
+    .replace(/&#39;/gi, "'")
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+function formatSalesChannel(rawSource: unknown): string {
+  const s = String(rawSource || '').trim().toLowerCase();
+  if (!s || s === 'web') return 'Online Store';
+  if (s === 'pos') return 'Point of Sale';
+  if (s === 'shopify_draft_order') return 'Draft Orders';
+  if (s === 'iphone' || s === 'android') return 'Mobile App';
+  return s.replace(/[_-]+/g, ' ').replace(/\b\w/g, (c) => c.toUpperCase());
+}
+
+export function normalizeShopifyOrderEvent(raw: Record<string, unknown>) {
+  const id = String(raw.id || `evt-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`);
+  const verb = String(raw.verb || '').toLowerCase();
+  const subjectType = String(raw.subject_type || '').toLowerCase();
+  const rawMessage = stripHtmlText(String(raw.message || raw.body || raw.description || 'Order updated.'));
+  const rawDetail = raw.body && raw.message ? stripHtmlText(String(raw.body)) : '';
+  const author = String(raw.author || 'Shopify').trim() || 'Shopify';
+  const timestamp = String(raw.created_at || new Date().toISOString());
+
+  let type:
+    | 'comment'
+    | 'payment'
+    | 'fulfillment'
+    | 'email'
+    | 'risk'
+    | 'note'
+    | 'system'
+    | 'refund'
+    | 'cancel'
+    | 'edit' = 'system';
+
+  const haystack = `${verb} ${subjectType} ${rawMessage}`.toLowerCase();
+  if (verb === 'comment' || haystack.includes('comment')) type = 'comment';
+  else if (haystack.includes('email') || haystack.includes('confirmation email')) type = 'email';
+  else if (haystack.includes('refund')) type = 'refund';
+  else if (haystack.includes('cancel')) type = 'cancel';
+  else if (haystack.includes('risk') || haystack.includes('fraud')) type = 'risk';
+  else if (haystack.includes('fulfill') || haystack.includes('ship') || haystack.includes('deliver')) type = 'fulfillment';
+  else if (haystack.includes('payment') || haystack.includes('paid') || haystack.includes('captured') || haystack.includes('authorized')) type = 'payment';
+  else if (haystack.includes('note')) type = 'note';
+  else if (haystack.includes('edit') || haystack.includes('updated')) type = 'edit';
+
+  return {
+    id: `shp-ev-${id}`,
+    type,
+    message: rawMessage.slice(0, 500),
+    detail: rawDetail ? rawDetail.slice(0, 500) : undefined,
+    author: author.slice(0, 120),
+    timestamp,
+    source: 'shopify' as const,
+  };
+}
+
 export function normalizeShopifyOrder(raw: Record<string, unknown>) {
   const customer = (raw.customer as Record<string, unknown> | undefined) || {};
   const shipping = (raw.shipping_address as Record<string, unknown> | undefined) || {};
+  const billing = (raw.billing_address as Record<string, unknown> | undefined) || {};
   const lineItems = Array.isArray(raw.line_items) ? raw.line_items : [];
   const fulfillments = Array.isArray(raw.fulfillments) ? raw.fulfillments : [];
   const latestFulfillment = (fulfillments[0] as Record<string, unknown> | undefined) || {};
+  const shippingLines = Array.isArray(raw.shipping_lines) ? raw.shipping_lines : [];
+  const firstShippingLine = (shippingLines[0] as Record<string, unknown> | undefined) || {};
+  const noteAttributes = Array.isArray(raw.note_attributes) ? raw.note_attributes : [];
 
-  const firstName = String(customer.first_name || shipping.first_name || '').trim();
-  const lastName = String(customer.last_name || shipping.last_name || '').trim();
+  const firstName = String(customer.first_name || shipping.first_name || billing.first_name || '').trim();
+  const lastName = String(customer.last_name || shipping.last_name || billing.last_name || '').trim();
   const fullName = `${firstName} ${lastName}`.trim() || String(raw.email || 'Walk-in Customer');
 
   const rawFulfillmentStatus = String(raw.fulfillment_status || '').toLowerCase();
   const cancelledAt = raw.cancelled_at ? String(raw.cancelled_at) : null;
+  let fulfillmentStatus: 'Unfulfilled' | 'Partially fulfilled' | 'Fulfilled' | 'Restocked' = 'Unfulfilled';
+  if (rawFulfillmentStatus === 'fulfilled') {
+    fulfillmentStatus = 'Fulfilled';
+  } else if (rawFulfillmentStatus === 'partial') {
+    fulfillmentStatus = 'Partially fulfilled';
+  } else if (rawFulfillmentStatus === 'restocked') {
+    fulfillmentStatus = 'Restocked';
+  }
+
   let status = 'Pending';
   if (cancelledAt) {
     status = 'Cancelled';
@@ -587,8 +805,8 @@ export function normalizeShopifyOrder(raw: Record<string, unknown>) {
     status = 'Processing';
   }
 
-  const city = String(shipping.city || 'Metro Manila');
-  const province = String(shipping.province || 'NCR');
+  const city = String(shipping.city || billing.city || 'Metro Manila');
+  const province = String(shipping.province || billing.province || 'NCR');
   const region = /cebu|iloilo|bacolod|visayas|leyte|bohol/i.test(`${city} ${province}`)
     ? 'Visayas'
     : /davao|cagayan|zamboanga|mindanao|gensan/i.test(`${city} ${province}`)
@@ -599,39 +817,190 @@ export function normalizeShopifyOrder(raw: Record<string, unknown>) {
         ? 'Metro Manila'
         : 'Luzon';
 
+  const shippingAddress = [shipping.address1, shipping.address2, city, province, shipping.zip]
+    .filter(Boolean)
+    .join(', ');
+  const billingAddress = [billing.address1, billing.address2, billing.city, billing.province, billing.zip]
+    .filter(Boolean)
+    .join(', ');
+
+  const totalPrice = Number(raw.total_price || 0);
+  const subtotalPrice = raw.subtotal_price !== undefined ? Number(raw.subtotal_price || 0) : undefined;
+  const totalTax = raw.total_tax !== undefined ? Number(raw.total_tax || 0) : undefined;
+  const shippingFeeFromSet = (
+    raw.total_shipping_price_set as { shop_money?: { amount?: unknown } } | undefined
+  )?.shop_money?.amount;
+  const shippingFeePhp =
+    shippingFeeFromSet !== undefined
+      ? Number(shippingFeeFromSet || 0)
+      : shippingLines.length > 0
+        ? shippingLines.reduce(
+            (sum, sl) => sum + Number((sl as Record<string, unknown>).price || 0),
+            0
+          )
+        : undefined;
+  const rawWeightGrams = Number(raw.total_weight);
+  const totalWeightKg = Number.isFinite(rawWeightGrams) ? Math.round((rawWeightGrams / 1000) * 100) / 100 : undefined;
+
+  const additionalDetails = noteAttributes
+    .map((attr) => {
+      const a = (attr && typeof attr === 'object' ? attr : {}) as Record<string, unknown>;
+      return {
+        name: String(a.name || '').trim(),
+        value: String(a.value ?? '').trim(),
+      };
+    })
+    .filter((a) => a.name);
+
+  const locationAttr = additionalDetails.find((a) => /location/i.test(a.name));
+  const fulfillmentLocation =
+    String(latestFulfillment.location_id || '') ||
+    locationAttr?.value ||
+    'Valenzuela Main Hub';
+
+  const paymentMethod =
+    Array.isArray(raw.payment_gateway_names) && raw.payment_gateway_names[0]
+      ? String(raw.payment_gateway_names[0])
+      : 'Shopify Payments';
+  const createdAt = String(raw.created_at || new Date().toISOString());
+  const updatedAt = String(raw.updated_at || createdAt);
+  const confirmationNumber = raw.confirmation_number ? String(raw.confirmation_number) : undefined;
+  const checkoutId = raw.checkout_id ? String(raw.checkout_id) : undefined;
+  const salesChannel = formatSalesChannel(raw.source_name);
+  const customerOrdersCount = Number.isFinite(Number(customer.orders_count))
+    ? Number(customer.orders_count)
+    : undefined;
+
+  const initialTimeline: Array<{
+    id: string;
+    type: 'payment' | 'fulfillment' | 'email' | 'risk' | 'note' | 'system' | 'cancel';
+    message: string;
+    detail?: string;
+    author?: string;
+    timestamp: string;
+    source: 'shopify';
+  }> = [];
+
+  if (cancelledAt) {
+    initialTimeline.push({
+      id: `tl-cancel-${String(raw.id || '0')}`,
+      type: 'cancel',
+      message: 'This order was cancelled.',
+      detail: raw.cancel_reason ? `Reason: ${String(raw.cancel_reason)}` : undefined,
+      author: 'Shopify',
+      timestamp: cancelledAt,
+      source: 'shopify',
+    });
+  }
+  if (fulfillmentStatus === 'Fulfilled' || fulfillmentStatus === 'Partially fulfilled') {
+    initialTimeline.push({
+      id: `tl-ful-${String(raw.id || '0')}`,
+      type: 'fulfillment',
+      message:
+        fulfillmentStatus === 'Fulfilled'
+          ? `Order marked as fulfilled${latestFulfillment.tracking_number ? ` (tracking ${String(latestFulfillment.tracking_number)})` : ''}.`
+          : 'Order partially fulfilled.',
+      detail: latestFulfillment.tracking_company ? `Carrier: ${String(latestFulfillment.tracking_company)}` : undefined,
+      author: 'Shopify',
+      timestamp: String(latestFulfillment.created_at || updatedAt),
+      source: 'shopify',
+    });
+  }
+  if (raw.note) {
+    initialTimeline.push({
+      id: `tl-note-${String(raw.id || '0')}`,
+      type: 'note',
+      message: 'Note added to this order.',
+      detail: String(raw.note),
+      author: fullName,
+      timestamp: createdAt,
+      source: 'shopify',
+    });
+  }
+  if (String(raw.financial_status || '').toLowerCase() === 'paid') {
+    initialTimeline.push({
+      id: `tl-pay-${String(raw.id || '0')}`,
+      type: 'payment',
+      message: `A ₱${totalPrice.toLocaleString('en-PH', { minimumFractionDigits: 2, maximumFractionDigits: 2 })} PHP payment was processed via ${paymentMethod}.`,
+      author: 'Shopify',
+      timestamp: createdAt,
+      source: 'shopify',
+    });
+  }
+  if (confirmationNumber) {
+    initialTimeline.push({
+      id: `tl-conf-${String(raw.id || '0')}`,
+      type: 'system',
+      message: `Confirmation #${confirmationNumber} was generated for this order.`,
+      author: 'Shopify',
+      timestamp: createdAt,
+      source: 'shopify',
+    });
+  }
+  initialTimeline.push({
+    id: `tl-placed-${String(raw.id || '0')}`,
+    type: 'system',
+    message: `${fullName} placed this order on ${salesChannel}${checkoutId ? ` (checkout #${checkoutId})` : ''}.`,
+    author: fullName,
+    timestamp: createdAt,
+    source: 'shopify',
+  });
+
   return {
     id: String(raw.name || `#${raw.id || ''}`),
     shopifyOrderId: String(raw.id || ''),
     customerName: fullName,
     customerEmail: String(raw.email || customer.email || ''),
-    customerPhone: String(shipping.phone || customer.phone || ''),
-    createdAt: String(raw.created_at || new Date().toISOString()),
-    totalPhp: Number(raw.total_price || 0),
+    customerPhone: String(shipping.phone || customer.phone || billing.phone || ''),
+    createdAt,
+    totalPhp: totalPrice,
+    subtotalPhp: Number.isFinite(subtotalPrice) ? subtotalPrice : undefined,
+    shippingFeePhp: Number.isFinite(shippingFeePhp) ? shippingFeePhp : undefined,
+    taxPhp: Number.isFinite(totalTax) ? totalTax : undefined,
+    taxesIncluded: Boolean(raw.taxes_included),
+    totalWeightKg,
     refundedPhp: 0,
     refunds: [],
-    paymentMethod:
-      Array.isArray(raw.payment_gateway_names) && raw.payment_gateway_names[0]
-        ? String(raw.payment_gateway_names[0])
-        : 'Shopify Payments',
+    paymentMethod,
     paymentStatus: String(raw.financial_status || 'pending'),
     status,
-    shippingAddress: [shipping.address1, shipping.address2, city, province, shipping.zip]
-      .filter(Boolean)
-      .join(', '),
+    fulfillmentStatus,
+    salesChannel,
+    shippingMethod: String(firstShippingLine.title || 'Standard Shipping'),
+    fulfillmentLocation,
+    shippingAddress,
+    billingAddress: billingAddress && billingAddress !== shippingAddress ? billingAddress : undefined,
     city,
     region,
     courier: String(latestFulfillment.tracking_company || 'Uratex Dedicated Fleet'),
     trackingNumber: String(latestFulfillment.tracking_number || ''),
     trackingUrl: validateSafeHttpsUrl(String(latestFulfillment.tracking_url || '')),
     eta: latestFulfillment.shipment_status === 'delivered' ? 'Delivered' : 'Scheduled 2–5 business days',
+    confirmationNumber,
+    checkoutId,
+    fraudRisk: 'Low' as const,
+    customerOrdersCount,
+    additionalDetails: additionalDetails.length > 0 ? additionalDetails : undefined,
+    timeline: initialTimeline,
     items: lineItems.map((item) => {
       const li = item as Record<string, unknown>;
+      const rawProps = Array.isArray(li.properties) ? li.properties : [];
+      const properties = rawProps
+        .map((prop) => {
+          const p = (prop && typeof prop === 'object' ? prop : {}) as Record<string, unknown>;
+          return {
+            name: String(p.name || '').trim(),
+            value: String(p.value ?? '').trim(),
+          };
+        })
+        .filter((p) => p.name);
       return {
         sku: String(li.sku || 'URX-SKU'),
         name: String(li.title || 'Uratex Product'),
         variant: String(li.variant_title || 'Standard'),
         quantity: Number(li.quantity || 1),
         unitPricePhp: Number(li.price || 0),
+        properties: properties.length > 0 ? properties : undefined,
       };
     }),
     notes: raw.note
@@ -640,7 +1009,7 @@ export function normalizeShopifyOrder(raw: Record<string, unknown>) {
             id: `sn-${String(raw.id || '0')}`,
             author: 'Shopify Order Note',
             body: String(raw.note),
-            createdAt: String(raw.updated_at || raw.created_at || new Date().toISOString()),
+            createdAt: updatedAt,
           },
         ]
       : [],
@@ -656,8 +1025,8 @@ export function normalizeShopifyOrder(raw: Record<string, unknown>) {
         id: `t-sync-${String(raw.id || '0')}`,
         stage: status === 'Delivered' ? 'Delivered' : status === 'Shipped' ? 'In Transit' : 'Synced from Shopify',
         location: city,
-        timestamp: String(raw.updated_at || raw.created_at || new Date().toISOString()),
-        detail: `Status: ${status}`,
+        timestamp: updatedAt,
+        detail: `Status: ${status} · Fulfillment: ${fulfillmentStatus}`,
       },
     ],
     source: 'shopify' as const,
@@ -731,10 +1100,13 @@ export function jsonResponse(body: unknown, status = 200): Response {
 }
 
 export function sanitizeOrderPatchBody(input: unknown, orderId: string): Record<string, unknown> {
-  const { note, tags, shippingAddress } = (input && typeof input === 'object' ? input : {}) as {
+  const { note, tags, shippingAddress, noteAttributes } = (
+    input && typeof input === 'object' ? input : {}
+  ) as {
     note?: unknown;
     tags?: unknown;
     shippingAddress?: unknown;
+    noteAttributes?: unknown;
   };
 
   const payload: Record<string, unknown> = { id: orderId };
@@ -750,6 +1122,20 @@ export function sanitizeOrderPatchBody(input: unknown, orderId: string): Record<
   }
   if (typeof shippingAddress === 'string' && shippingAddress.trim()) {
     payload.shipping_address = { address1: shippingAddress.trim().slice(0, 200) };
+  }
+  if (Array.isArray(noteAttributes)) {
+    payload.note_attributes = noteAttributes
+      .map((item) => {
+        const obj = (item && typeof item === 'object' ? item : {}) as {
+          name?: unknown;
+          value?: unknown;
+        };
+        const name = typeof obj.name === 'string' ? obj.name.trim().slice(0, 80) : '';
+        const value = typeof obj.value === 'string' ? obj.value.trim().slice(0, 240) : '';
+        return name ? { name, value } : null;
+      })
+      .filter((x): x is { name: string; value: string } => x !== null)
+      .slice(0, 25);
   }
   return payload;
 }

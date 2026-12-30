@@ -1,5 +1,10 @@
 import { requireAuth } from '../../../_shared/auth';
 import {
+  buildPublicRefreshTokenFields,
+  issueAndSaveRefreshTokenD1,
+} from '../../../_shared/refreshToken';
+import { extractClientMeta, recordSecurityEventSafe } from '../../../_shared/securityLog';
+import {
   buildPublicCredentialsStatus,
   CfPagesContext,
   jsonResponse,
@@ -87,8 +92,13 @@ export const onRequestPost = async (context: CfPagesContext) => {
     updatedAt: nowIso,
   };
 
+  let refreshRecord = null;
   try {
     await saveCredentialsToD1(context.env, updated);
+    refreshRecord = await issueAndSaveRefreshTokenD1(context.env, {
+      shopifyRefreshToken: tokenResult.refreshToken,
+      nowIso,
+    });
   } catch (err) {
     return jsonResponse(
       {
@@ -101,15 +111,31 @@ export const onRequestPost = async (context: CfPagesContext) => {
     );
   }
 
+  const refreshFields = buildPublicRefreshTokenFields(refreshRecord);
   const encryptionEnabled = Boolean((context.env.TOKEN_ENCRYPTION_KEY || '').trim());
-  return jsonResponse(
-    buildPublicCredentialsStatus(updated, {
+  const status = {
+    ...buildPublicCredentialsStatus(updated, {
       d1Bound: true,
       encryptionEnabled,
       source: 'd1',
-      message: encryptionEnabled
-        ? `Generated new Shopify access token and stored it encrypted in Cloudflare D1.`
-        : `Generated new Shopify access token and stored it in Cloudflare D1.`,
-    })
-  );
+      message: tokenResult.refreshToken
+        ? 'Generated access token and saved Shopify refresh token to Cloudflare D1.'
+        : 'Generated access token and saved a daily 11:00 PM Manila refresh token record to Cloudflare D1.',
+    }),
+    ...refreshFields,
+  };
+
+  const meta = extractClientMeta(context.request);
+  await recordSecurityEventSafe(context.env.DB, {
+    audit: {
+      category: 'shopify',
+      severity: 'info',
+      actor: auth.user.email,
+      ip: meta.ip,
+      action: 'Generated Shopify access & refresh token',
+      detail: `Access ${status.tokenPrefix}••••${status.tokenLast4} · Refresh ${refreshFields.refreshTokenPrefix}••••${refreshFields.refreshTokenLast4} (${refreshFields.refreshTokenSource}).`,
+    },
+  });
+
+  return jsonResponse(status);
 };

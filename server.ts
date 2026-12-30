@@ -7,6 +7,7 @@ import {
   buildPublicCredentialsStatus,
   getShopifyConfig,
   normalizeShopifyOrder,
+  normalizeShopifyOrderEvent,
   normalizeShopifyProductVariants,
   normalizeStoreDomain,
   requestShopifyClientCredentialsToken,
@@ -1551,6 +1552,47 @@ function createApp() {
     });
   });
 
+  app.get('/api/shopify/orders/:orderId/events', async (req: Request, res: Response) => {
+    const auth = await requireExpressAuth(req, res, 'workspace:read');
+    if (!auth) return;
+    const config = resolveExpressShopifyConfig();
+    const orderId = String(req.params.orderId || '').trim();
+    if (!SAFE_ORDER_ID_REGEX.test(orderId)) {
+      res.status(400).json({ error: 'Invalid order ID format.' });
+      return;
+    }
+
+    if (!config.hasToken) {
+      res.json({
+        live: false,
+        orderId,
+        events: [],
+        message: 'Connect Shopify Admin API to pull live order timeline events.',
+      });
+      return;
+    }
+
+    const result = await shopifyRequest(
+      config,
+      `/orders/${encodeURIComponent(orderId)}/events.json?limit=100`
+    );
+    if (!result.ok) {
+      res.status(result.status >= 400 && result.status < 500 ? result.status : 502).json({
+        live: false,
+        orderId,
+        events: [],
+        error: result.error || 'Unable to load Shopify order timeline events.',
+      });
+      return;
+    }
+    const rawEvents = (result.data as { events?: Record<string, unknown>[] })?.events || [];
+    res.json({
+      live: true,
+      orderId,
+      events: rawEvents.map((ev) => normalizeShopifyOrderEvent(ev)),
+    });
+  });
+
   app.post('/api/shopify/orders/:orderId/fulfill', async (req: Request, res: Response) => {
     const auth = await requireExpressAuth(req, res, 'orders:fulfill');
     if (!auth) return;
@@ -1562,18 +1604,18 @@ function createApp() {
     }
 
     const fulfillment = sanitizeFulfillmentBody(req.body);
-    if (!fulfillment.trackingNumber) {
-      res.status(400).json({ error: 'Tracking number is required to create a fulfillment.' });
-      return;
-    }
+    const hasTracking = Boolean(fulfillment.trackingNumber);
 
     if (!config.hasToken) {
       res.json({
         live: false,
         fulfilled: true,
+        fulfillmentStatus: 'Fulfilled',
         orderId,
         ...fulfillment,
-        message: `Fulfillment ${fulfillment.trackingNumber} recorded in workspace.`,
+        message: hasTracking
+          ? `Fulfillment ${fulfillment.trackingNumber} recorded in workspace.`
+          : 'Order marked as fulfilled in workspace.',
       });
       return;
     }
@@ -1595,19 +1637,21 @@ function createApp() {
       return;
     }
 
+    const fulfillmentPayload: Record<string, unknown> = {
+      line_items_by_fulfillment_order: [{ fulfillment_order_id: openFo.id }],
+      notify_customer: fulfillment.notifyCustomer,
+    };
+    if (hasTracking) {
+      fulfillmentPayload.tracking_info = {
+        company: fulfillment.courier,
+        number: fulfillment.trackingNumber,
+        url: fulfillment.trackingUrl || undefined,
+      };
+    }
+
     const createRes = await shopifyRequest(config, '/fulfillments.json', {
       method: 'POST',
-      body: JSON.stringify({
-        fulfillment: {
-          line_items_by_fulfillment_order: [{ fulfillment_order_id: openFo.id }],
-          tracking_info: {
-            company: fulfillment.courier,
-            number: fulfillment.trackingNumber,
-            url: fulfillment.trackingUrl || undefined,
-          },
-          notify_customer: fulfillment.notifyCustomer,
-        },
-      }),
+      body: JSON.stringify({ fulfillment: fulfillmentPayload }),
     });
 
     if (!createRes.ok) {
@@ -1618,9 +1662,12 @@ function createApp() {
     res.json({
       live: true,
       fulfilled: true,
+      fulfillmentStatus: 'Fulfilled',
       orderId,
       ...fulfillment,
-      message: `Fulfillment created on Shopify with tracking ${fulfillment.trackingNumber}.`,
+      message: hasTracking
+        ? `Fulfillment created on Shopify with tracking ${fulfillment.trackingNumber}.`
+        : 'Order marked as fulfilled on Shopify.',
     });
   });
 

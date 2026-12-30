@@ -1,6 +1,8 @@
 import {
+  FulfillmentStatus,
   InquiryPriority,
   InquiryStatus,
+  Order,
   OrderStatus,
   RmaStatus,
   SlaState,
@@ -19,6 +21,33 @@ export function OrderStatusLabel({ status }: { status: OrderStatus }) {
     Returned: 'text-slate-600',
   };
   return <span className={`text-xs font-semibold whitespace-nowrap ${tone[status]}`}>{status}</span>;
+}
+
+export function FulfillmentStatusLabel({ status }: { status: FulfillmentStatus }) {
+  const tone: Record<FulfillmentStatus, string> = {
+    Unfulfilled: 'text-amber-700',
+    'Partially fulfilled': 'text-sky-700',
+    Fulfilled: 'text-emerald-700',
+    Restocked: 'text-slate-600',
+    Scheduled: 'text-[#0B3B8C]',
+    'On hold': 'text-rose-700',
+  };
+  return (
+    <span className={`text-xs font-semibold whitespace-nowrap ${tone[status]}`}>
+      {status}
+    </span>
+  );
+}
+
+export function PaymentStatusLabel({ status }: { status: Order['paymentStatus'] }) {
+  const map: Record<Order['paymentStatus'], { label: string; tone: string }> = {
+    paid: { label: 'Paid', tone: 'text-emerald-700' },
+    pending: { label: 'Payment pending', tone: 'text-amber-700' },
+    partially_refunded: { label: 'Partially refunded', tone: 'text-sky-700' },
+    refunded: { label: 'Refunded', tone: 'text-rose-700' },
+  };
+  const cfg = map[status] || { label: status, tone: 'text-slate-600' };
+  return <span className={`text-xs font-semibold whitespace-nowrap ${cfg.tone}`}>{cfg.label}</span>;
 }
 
 export function InquiryStatusLabel({ status }: { status: InquiryStatus }) {

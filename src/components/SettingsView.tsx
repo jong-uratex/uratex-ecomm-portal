@@ -204,7 +204,7 @@ export function SettingsView({
         </div>
 
         {/* Unboxed Status Summary Row */}
-        <div className="grid grid-cols-1 sm:grid-cols-3 gap-4 py-3.5 border-y border-slate-200 text-xs">
+        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4 py-3.5 border-y border-slate-200 text-xs">
           <div>
             <p className="text-slate-500">Credential storage</p>
             <p className="font-medium text-slate-900 mt-0.5">{sourceLabel}</p>
@@ -245,6 +245,37 @@ export function SettingsView({
               </p>
             )}
           </div>
+          <div>
+            <p className="text-slate-500">Stored refresh token</p>
+            <p className="font-mono font-medium text-slate-900 mt-0.5">
+              {credentialsStatus?.hasRefreshToken
+                ? `${credentialsStatus.refreshTokenPrefix || ''}••••${credentialsStatus.refreshTokenLast4 || ''}`
+                : 'Not generated yet'}
+            </p>
+            {credentialsStatus?.hasRefreshToken ? (
+              <>
+                <p className="text-[11px] text-slate-500 mt-0.5">
+                  {credentialsStatus.refreshTokenSource === 'shopify'
+                    ? 'Shopify refresh token'
+                    : 'Portal refresh key (D1)'}
+                </p>
+                {credentialsStatus.lastRefreshedAt ? (
+                  <p className="text-[11px] text-slate-500">
+                    Refreshed {formatDateTime(credentialsStatus.lastRefreshedAt)}
+                    {credentialsStatus.refreshCount ? ` (${credentialsStatus.refreshCount}×)` : ''}
+                  </p>
+                ) : credentialsStatus.refreshTokenIssuedAt ? (
+                  <p className="text-[11px] text-slate-500">
+                    Issued {formatDateTime(credentialsStatus.refreshTokenIssuedAt)}
+                  </p>
+                ) : null}
+              </>
+            ) : (
+              <p className="text-[11px] text-slate-500 mt-0.5">
+                Created on token generation
+              </p>
+            )}
+          </div>
         </div>
 
         {credentialsStatus?.tokenScope && (
@@ -253,6 +284,36 @@ export function SettingsView({
             <span className="font-mono text-slate-800 break-all">{credentialsStatus.tokenScope}</span>
           </p>
         )}
+
+        <div className="px-4 py-3 bg-slate-50 border border-slate-200 rounded-lg flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-xs">
+          <div>
+            <p className="font-medium text-slate-900">
+              Automatic renewal: Daily at 11:00 PM Manila Time (15:00 UTC)
+            </p>
+            <p className="text-[11px] text-slate-600 mt-0.5">
+              Missed windows also auto-renew on the next Shopify request. For exact 11:00 PM daily runs, set{' '}
+              <span className="font-mono text-slate-800">TOKEN_RENEW_CRON_SECRET</span> in both Cloudflare Pages and GitHub Secrets.
+            </p>
+          </div>
+          <span className="text-[11px] font-medium text-[#0B3B8C] whitespace-nowrap tabular-nums">
+            Next:{' '}
+            {(() => {
+              const now = new Date();
+              const next = new Date(
+                Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate(), 15, 0, 0, 0)
+              );
+              if (next.getTime() <= now.getTime()) next.setUTCDate(next.getUTCDate() + 1);
+              return next.toLocaleString('en-PH', {
+                timeZone: 'Asia/Manila',
+                month: 'short',
+                day: 'numeric',
+                hour: 'numeric',
+                minute: '2-digit',
+              });
+            })()}{' '}
+            PHT
+          </span>
+        </div>
 
         <form onSubmit={(e) => void handleSaveCredentials(e)} className="space-y-4">
           <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">

@@ -3,6 +3,7 @@ import {
   CustomerNote,
   CustomerProfile,
   DeliveryRegion,
+  FulfillmentStatus,
   InquiryPriority,
   InquiryStatus,
   InquiryTicket,
@@ -10,6 +11,7 @@ import {
   Order,
   OrderRefund,
   OrderStatus,
+  OrderTimelineEvent,
   RmaClaim,
   SlaState,
   StockHealth,
@@ -205,16 +207,216 @@ export function autoEscalateOverdueTickets(
   return { updatedInquiries, escalatedCount };
 }
 
+export function getFulfillmentStatus(
+  order: Pick<Order, 'fulfillmentStatus' | 'status' | 'paymentStatus'>
+): FulfillmentStatus {
+  if (order.fulfillmentStatus) return order.fulfillmentStatus;
+  if (order.status === 'Shipped' || order.status === 'Delivered') return 'Fulfilled';
+  if (order.status === 'Returned') return 'Restocked';
+  if (order.status === 'Cancelled' && order.paymentStatus === 'refunded') return 'Restocked';
+  return 'Unfulfilled';
+}
+
+export function calculateOrderBreakdown(order: Order) {
+  const itemCount = order.items.reduce((sum, i) => sum + Math.max(0, i.quantity || 0), 0);
+  const linesSubtotal = order.items.reduce(
+    (sum, i) => sum + Number(i.unitPricePhp || 0) * Math.max(0, i.quantity || 0),
+    0
+  );
+  const subtotalPhp =
+    typeof order.subtotalPhp === 'number' && Number.isFinite(order.subtotalPhp)
+      ? order.subtotalPhp
+      : Math.round(linesSubtotal * 100) / 100;
+  const inferredShipping = Math.max(0, Math.round((order.totalPhp - subtotalPhp) * 100) / 100);
+  const shippingFeePhp =
+    typeof order.shippingFeePhp === 'number' && Number.isFinite(order.shippingFeePhp)
+      ? order.shippingFeePhp
+      : inferredShipping;
+  const taxesIncluded = order.taxesIncluded !== undefined ? order.taxesIncluded : true;
+  const taxPhp =
+    typeof order.taxPhp === 'number' && Number.isFinite(order.taxPhp)
+      ? order.taxPhp
+      : Math.round(((order.totalPhp * 12) / 112) * 100) / 100;
+  const { refundedPhp, remainingPhp, isFullyRefunded } = calculateRefundSummary(order);
+  const paidPhp =
+    order.paymentStatus === 'pending'
+      ? 0
+      : Math.max(0, Math.round((order.totalPhp - refundedPhp) * 100) / 100);
+  return {
+    itemCount,
+    subtotalPhp,
+    shippingFeePhp,
+    taxPhp,
+    taxesIncluded,
+    totalPhp: order.totalPhp,
+    paidPhp,
+    refundedPhp,
+    remainingPhp,
+    isFullyRefunded,
+  };
+}
+
+export function buildOrderTimeline(
+  order: Order,
+  liveEvents: OrderTimelineEvent[] = []
+): OrderTimelineEvent[] {
+  const items: OrderTimelineEvent[] = [];
+  const seenIds = new Set<string>();
+  const pushUnique = (ev: OrderTimelineEvent) => {
+    if (!ev.id || seenIds.has(ev.id)) return;
+    seenIds.add(ev.id);
+    items.push(ev);
+  };
+
+  for (const ev of liveEvents) pushUnique(ev);
+  for (const ev of order.timeline || []) pushUnique(ev);
+
+  // Merge tracking history events that aren't already represented in timeline
+  for (const tr of order.trackingHistory || []) {
+    pushUnique({
+      id: `trk-${tr.id}`,
+      type: /cancel/i.test(tr.stage)
+        ? 'cancel'
+        : /fulfill|ship|transit|deliver/i.test(tr.stage)
+          ? 'fulfillment'
+          : 'system',
+      message: tr.stage,
+      detail: [tr.detail, tr.location].filter(Boolean).join(' · '),
+      author: tr.location || 'Logistics',
+      timestamp: tr.timestamp,
+      source: order.source,
+    });
+  }
+
+  // Merge refunds if not already present
+  for (const rf of order.refunds || []) {
+    pushUnique({
+      id: `ref-${rf.id}`,
+      type: 'refund',
+      message: `A ${formatPhp(rf.amountPhp)} PHP refund was processed by ${rf.actor}.`,
+      detail: `${rf.reason}${rf.restock ? ' · Items restocked' : ''}`,
+      author: rf.actor,
+      timestamp: rf.createdAt,
+      source: rf.source,
+    });
+  }
+
+  // Merge internal notes not already captured as timeline note events
+  for (const n of order.notes || []) {
+    const alreadyExists = items.some(
+      (existing) =>
+        (existing.type === 'note' || existing.type === 'comment') &&
+        existing.detail === n.body
+    );
+    if (!alreadyExists) {
+      pushUnique({
+        id: `note-${n.id}`,
+        type: 'note',
+        message: `Note added by ${n.author}.`,
+        detail: n.body,
+        author: n.author,
+        timestamp: n.createdAt,
+        source: order.source,
+      });
+    }
+  }
+
+  const hasPlacement = items.some((e) => /placed this order|order created/i.test(e.message));
+  if (!hasPlacement) {
+    pushUnique({
+      id: `syn-placed-${order.id}`,
+      type: 'system',
+      message: `${order.customerName} placed this order on ${order.salesChannel || 'Online Store'}${
+        order.checkoutId ? ` (checkout #${order.checkoutId})` : ''
+      }.`,
+      author: order.customerName,
+      timestamp: order.createdAt,
+      source: order.source,
+    });
+  }
+
+  if (order.confirmationNumber && !items.some((e) => e.message.includes(order.confirmationNumber!))) {
+    pushUnique({
+      id: `syn-conf-${order.id}`,
+      type: 'system',
+      message: `Confirmation #${order.confirmationNumber} was generated for this order.`,
+      author: 'Shopify',
+      timestamp: order.createdAt,
+      source: order.source,
+    });
+  }
+
+  if (
+    order.paymentStatus !== 'pending' &&
+    !items.some((e) => e.type === 'payment')
+  ) {
+    pushUnique({
+      id: `syn-pay-${order.id}`,
+      type: 'payment',
+      message: `A ₱${order.totalPhp.toLocaleString('en-PH', {
+        minimumFractionDigits: 2,
+        maximumFractionDigits: 2,
+      })} PHP payment was processed via ${order.paymentMethod}.`,
+      author: 'Payments',
+      timestamp: order.createdAt,
+      source: order.source,
+    });
+  }
+
+  return items.sort((a, b) => {
+    const ta = new Date(a.timestamp).getTime();
+    const tb = new Date(b.timestamp).getTime();
+    return (Number.isNaN(tb) ? 0 : tb) - (Number.isNaN(ta) ? 0 : ta);
+  });
+}
+
+export function groupTimelineByDate(
+  events: OrderTimelineEvent[],
+  nowMs: number = Date.now()
+): Array<{ label: string; events: OrderTimelineEvent[] }> {
+  const nowDate = new Date(nowMs);
+  const todayKey = nowDate.toISOString().slice(0, 10);
+  const yestDate = new Date(nowMs - DAY_MS);
+  const yestKey = yestDate.toISOString().slice(0, 10);
+
+  const groups: Array<{ key: string; label: string; events: OrderTimelineEvent[] }> = [];
+  const byKey = new Map<string, { key: string; label: string; events: OrderTimelineEvent[] }>();
+
+  for (const ev of events) {
+    const d = new Date(ev.timestamp);
+    const valid = !Number.isNaN(d.getTime());
+    const key = valid ? d.toISOString().slice(0, 10) : 'unknown';
+    const label = !valid
+      ? 'Earlier'
+      : key === todayKey
+        ? 'Today'
+        : key === yestKey
+          ? 'Yesterday'
+          : d.toLocaleDateString('en-PH', { month: 'long', day: 'numeric', year: 'numeric' });
+    let grp = byKey.get(key);
+    if (!grp) {
+      grp = { key, label, events: [] };
+      byKey.set(key, grp);
+      groups.push(grp);
+    }
+    grp.events.push(ev);
+  }
+
+  return groups.map(({ label, events: groupEvents }) => ({ label, events: groupEvents }));
+}
+
 export function filterOrders(
   orders: Order[],
   query: string,
   status: OrderStatus | 'All',
-  region: DeliveryRegion | 'All' = 'All'
+  region: DeliveryRegion | 'All' = 'All',
+  fulfillment: FulfillmentStatus | 'All' = 'All'
 ): Order[] {
   const q = query.trim().toLowerCase();
   return orders.filter((order) => {
     if (status !== 'All' && order.status !== status) return false;
     if (region !== 'All' && order.region !== region) return false;
+    if (fulfillment !== 'All' && getFulfillmentStatus(order) !== fulfillment) return false;
     if (!q) return true;
     const matchesOrder =
       order.id.toLowerCase().includes(q) ||

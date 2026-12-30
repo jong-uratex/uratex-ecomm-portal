@@ -246,3 +246,67 @@ test('normalizeShopifyProductVariants maps product variants into Uratex inventor
   assert.equal(items[1].sizeVariant, 'Standard');
   assert.equal(items[1].onHand, 0);
 });
+
+test('normalizeShopifyOrder captures fulfillment status, breakdown, properties, and additional details', () => {
+  const normalized = normalizeShopifyOrder({
+    id: 33348,
+    name: '#33348',
+    email: 'mlmlucas@yahoo.com',
+    source_name: 'web',
+    confirmation_number: 'F8GAE568U',
+    checkout_id: 50456857772279,
+    subtotal_price: '989.50',
+    total_price: '1189.50',
+    total_tax: '106.02',
+    taxes_included: true,
+    financial_status: 'paid',
+    fulfillment_status: null,
+    note: 'Please deliver to lobby of Dayton 2',
+    note_attributes: [{ name: 'Type Of Order', value: 'Shipping' }],
+    shipping_lines: [{ title: 'Shipping Fee', price: '200.00' }],
+    shipping_address: {
+      first_name: 'Lisa',
+      last_name: 'Tolentino',
+      address1: 'Dayton 2 Unit 4-i',
+      city: 'Mandaluyong',
+      province: 'NCR',
+    },
+    line_items: [
+      {
+        sku: '80137867',
+        title: 'Uratex Monoblock Tuff Stool',
+        variant_title: 'Marble Beige',
+        quantity: 1,
+        price: '289.75',
+        properties: [{ name: '_odd', value: 'Wed Jan 6' }],
+      },
+    ],
+  });
+
+  assert.equal(normalized.fulfillmentStatus, 'Unfulfilled');
+  assert.equal(normalized.subtotalPhp, 989.5);
+  assert.equal(normalized.shippingFeePhp, 200);
+  assert.equal(normalized.taxPhp, 106.02);
+  assert.equal(normalized.taxesIncluded, true);
+  assert.equal(normalized.salesChannel, 'Online Store');
+  assert.equal(normalized.confirmationNumber, 'F8GAE568U');
+  assert.deepEqual(normalized.additionalDetails, [{ name: 'Type Of Order', value: 'Shipping' }]);
+  assert.deepEqual(normalized.items[0].properties, [{ name: '_odd', value: 'Wed Jan 6' }]);
+  assert.ok(normalized.timeline.length >= 3);
+});
+
+test('normalizeShopifyOrderEvent strips unsafe HTML tags and classifies events', async () => {
+  const { normalizeShopifyOrderEvent } = await import('./shopify');
+  const ev = normalizeShopifyOrderEvent({
+    id: 7001,
+    verb: 'mail_sent',
+    message: 'Order confirmation <a href="javascript:alert(1)">email</a> sent to Lisa.',
+    author: 'Shopify',
+    created_at: '2026-12-29T12:00:00Z',
+  });
+  assert.equal(ev.type, 'email');
+  assert.equal(ev.message.includes('<a'), false);
+  assert.equal(ev.message.includes('javascript:'), false);
+  assert.equal(ev.message, 'Order confirmation email sent to Lisa.');
+});
+

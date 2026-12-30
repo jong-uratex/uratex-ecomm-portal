@@ -11,11 +11,13 @@ import {
   buildDailyOrderSeries,
   buildDispatchManifestRows,
   buildInventoryCategoryStats,
+  buildOrderTimeline,
   buildShiftSummaryCsv,
   buildSkuReorderForecast,
   buildTicketBreakdowns,
   calculateAverageResolutionHours,
   calculateDashboardKpis,
+  calculateOrderBreakdown,
   calculateRefundSummary,
   calculateSlaState,
   computeAuditVariances,
@@ -23,7 +25,9 @@ import {
   filterInquiries,
   filterOrders,
   getAvailableStock,
+  getFulfillmentStatus,
   getStockHealth,
+  groupTimelineByDate,
 } from './portalLogic';
 import {
   createInitialPortalState,
@@ -253,3 +257,71 @@ test('sample data helpers remove only sample rows and re-add without duplicates'
   assert.equal(readdedAgain.orders.length, readded.orders.length);
   assert.equal(readdedAgain.inventory.length, readded.inventory.length);
 });
+
+test('getFulfillmentStatus derives status accurately and filterOrders filters by fulfillment', () => {
+  assert.equal(getFulfillmentStatus({ status: 'Processing', paymentStatus: 'paid' }), 'Unfulfilled');
+  assert.equal(getFulfillmentStatus({ status: 'Shipped', paymentStatus: 'paid' }), 'Fulfilled');
+  assert.equal(getFulfillmentStatus({ status: 'Delivered', paymentStatus: 'paid' }), 'Fulfilled');
+  assert.equal(getFulfillmentStatus({ status: 'Returned', paymentStatus: 'refunded' }), 'Restocked');
+  assert.equal(
+    getFulfillmentStatus({
+      status: 'Processing',
+      paymentStatus: 'paid',
+      fulfillmentStatus: 'Partially fulfilled',
+    }),
+    'Partially fulfilled'
+  );
+
+  const unfulfilledOnly = filterOrders(INITIAL_ORDERS, '', 'All', 'All', 'Unfulfilled');
+  assert.ok(unfulfilledOnly.every((o) => getFulfillmentStatus(o) === 'Unfulfilled'));
+  const fulfilledOnly = filterOrders(INITIAL_ORDERS, '', 'All', 'All', 'Fulfilled');
+  assert.ok(fulfilledOnly.every((o) => getFulfillmentStatus(o) === 'Fulfilled'));
+});
+
+test('calculateOrderBreakdown and buildOrderTimeline produce accurate totals and sorted groups', () => {
+  const order = {
+    ...INITIAL_ORDERS[0],
+    subtotalPhp: 989.5,
+    shippingFeePhp: 200,
+    totalPhp: 1189.5,
+    taxPhp: 106.02,
+    taxesIncluded: true,
+    confirmationNumber: 'F8GAE568U',
+    salesChannel: 'Online Store',
+    timeline: [
+      {
+        id: 'ev-comment-1',
+        type: 'comment' as const,
+        message: 'Called customer to confirm lobby drop-off.',
+        author: 'CS Agent',
+        timestamp: '2026-12-29T10:00:00.000Z',
+        source: 'workspace' as const,
+      },
+    ],
+  };
+
+  const breakdown = calculateOrderBreakdown(order);
+  assert.equal(breakdown.subtotalPhp, 989.5);
+  assert.equal(breakdown.shippingFeePhp, 200);
+  assert.equal(breakdown.taxPhp, 106.02);
+  assert.equal(breakdown.totalPhp, 1189.5);
+
+  const timeline = buildOrderTimeline(order, [
+    {
+      id: 'shp-ev-99',
+      type: 'email',
+      message: 'Order confirmation email was sent.',
+      author: 'Shopify',
+      timestamp: '2026-12-29T08:00:00.000Z',
+      source: 'shopify',
+    },
+  ]);
+  assert.ok(timeline.length >= 3);
+  assert.equal(timeline[0].id, 'ev-comment-1');
+  assert.ok(timeline.some((e) => e.message.includes('F8GAE568U')));
+  assert.ok(timeline.some((e) => e.id === 'shp-ev-99'));
+
+  const groups = groupTimelineByDate(timeline, new Date('2026-12-29T12:00:00.000Z').getTime());
+  assert.equal(groups[0].label, 'Today');
+});
+

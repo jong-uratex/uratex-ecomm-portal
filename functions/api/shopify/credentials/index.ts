@@ -1,5 +1,10 @@
 import { requireAuth } from '../../../_shared/auth';
 import {
+  buildPublicRefreshTokenFields,
+  clearRefreshTokenRecordD1,
+  readRefreshTokenRecordD1,
+} from '../../../_shared/refreshToken';
+import {
   buildPublicCredentialsStatus,
   CfPagesContext,
   CREDENTIALS_ROW_ID,
@@ -27,13 +32,15 @@ export const onRequestGet = async (context: CfPagesContext) => {
     try {
       const dbCreds = await readCredentialsFromD1(context.env);
       if (dbCreds) {
-        return jsonResponse(
-          buildPublicCredentialsStatus(dbCreds, {
+        const refreshRecord = await readRefreshTokenRecordD1(context.env.DB);
+        return jsonResponse({
+          ...buildPublicCredentialsStatus(dbCreds, {
             d1Bound: true,
             encryptionEnabled,
             source: 'd1',
-          })
-        );
+          }),
+          ...buildPublicRefreshTokenFields(refreshRecord),
+        });
       }
     } catch (err) {
       return jsonResponse(
@@ -180,6 +187,7 @@ export const onRequestDelete = async (context: CfPagesContext) => {
     await context.env.DB.prepare('DELETE FROM shopify_credentials WHERE id = ?')
       .bind(CREDENTIALS_ROW_ID)
       .run();
+    await clearRefreshTokenRecordD1(context.env.DB);
 
     const envStoreUrl = normalizeStoreDomain(context.env.SHOPIFY_STORE_DOMAIN || '') || DEFAULT_STORE_URL;
     const envApiVersion = SAFE_API_VERSION_REGEX.test((context.env.SHOPIFY_API_VERSION || '').trim())

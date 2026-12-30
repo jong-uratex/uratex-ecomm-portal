@@ -437,11 +437,26 @@ export default function App() {
   const handleUpdateOrder = useCallback(
     async (
       orderId: string,
-      updates: Partial<Pick<Order, 'status' | 'courier' | 'trackingNumber' | 'trackingUrl' | 'shippingAddress' | 'eta'>>
+      updates: Partial<
+        Pick<
+          Order,
+          | 'status'
+          | 'fulfillmentStatus'
+          | 'courier'
+          | 'trackingNumber'
+          | 'trackingUrl'
+          | 'shippingAddress'
+          | 'billingAddress'
+          | 'eta'
+          | 'tags'
+          | 'additionalDetails'
+        >
+      >
     ) => {
       const existing = portalState.orders.find((o) => o.id === orderId);
       if (!existing) return;
 
+      const actorName = currentUser?.fullName || 'CS Team';
       const nowIso = new Date().toISOString();
       setPortalState((prev) => ({
         ...prev,
@@ -458,15 +473,38 @@ export default function App() {
                     timestamp: nowIso,
                     detail: updates.trackingNumber
                       ? `Tracking: ${updates.trackingNumber}`
-                      : 'Updated by Customer Service team.',
+                      : `Updated by ${actorName}.`,
                   },
                 ]
               : o.trackingHistory;
+          const changedFields: string[] = [];
+          if (updates.status && updates.status !== o.status) changedFields.push(`status → ${updates.status}`);
+          if (updates.shippingAddress && updates.shippingAddress !== o.shippingAddress) changedFields.push('shipping address');
+          if (updates.billingAddress !== undefined && updates.billingAddress !== o.billingAddress) changedFields.push('billing address');
+          if (updates.tags) changedFields.push('tags');
+          if (updates.additionalDetails) changedFields.push('additional details');
+          if (updates.trackingNumber !== undefined && updates.trackingNumber !== o.trackingNumber) changedFields.push('tracking');
+          const nextTimeline =
+            changedFields.length > 0
+              ? [
+                  {
+                    id: `tl-edit-${Date.now()}`,
+                    type: 'edit' as const,
+                    message: `${actorName} edited the details of this order.`,
+                    detail: `Updated: ${changedFields.join(', ')}.`,
+                    author: actorName,
+                    timestamp: nowIso,
+                    source: 'workspace' as const,
+                  },
+                  ...(o.timeline || []),
+                ]
+              : o.timeline;
           return {
             ...o,
             ...updates,
             deliveredAt: updates.status === 'Delivered' ? o.deliveredAt || nowIso : o.deliveredAt,
             trackingHistory: nextHistory,
+            timeline: nextTimeline,
           };
         }),
       }));
@@ -474,29 +512,42 @@ export default function App() {
       try {
         const res = await patchShopifyOrder(existing.shopifyOrderId, {
           shippingAddress: updates.shippingAddress,
+          tags: updates.tags,
+          noteAttributes: updates.additionalDetails,
         });
         notify(`Order ${orderId} updated. ${res.live ? 'Pushed to Shopify.' : 'Saved to workspace.'}`);
       } catch {
         notify(`Order ${orderId} updated locally; Shopify push will retry on next sync.`);
       }
     },
-    [portalState.orders, notify]
+    [portalState.orders, currentUser?.fullName, notify]
   );
 
   const handleBulkUpdateOrders = useCallback(
-    (orderIds: string[], updates: Partial<Pick<Order, 'status' | 'courier'>>) => {
+    (
+      orderIds: string[],
+      updates: Partial<Pick<Order, 'status' | 'fulfillmentStatus' | 'courier'>>
+    ) => {
       const idSet = new Set(orderIds);
+      const actorName = currentUser?.fullName || 'CS Team';
       const nowIso = new Date().toISOString();
       setPortalState((prev) => ({
         ...prev,
         orders: prev.orders.map((o) => {
           if (!idSet.has(o.id)) return o;
           const detail = [
-            updates.status ? `Bulk status → ${updates.status}` : '',
+            updates.fulfillmentStatus ? `Fulfillment → ${updates.fulfillmentStatus}` : '',
+            updates.status ? `Status → ${updates.status}` : '',
             updates.courier ? `Courier → ${updates.courier}` : '',
           ]
             .filter(Boolean)
             .join(' · ');
+          const stageLabel =
+            updates.fulfillmentStatus === 'Fulfilled'
+              ? 'Marked as fulfilled'
+              : updates.status
+                ? `Bulk updated to ${updates.status}`
+                : 'Bulk courier assigned';
           return {
             ...o,
             ...updates,
@@ -505,30 +556,58 @@ export default function App() {
               ...o.trackingHistory,
               {
                 id: `t-bulk-${Date.now()}-${o.id}`,
-                stage: updates.status ? `Bulk updated to ${updates.status}` : 'Bulk courier assigned',
+                stage: stageLabel,
                 location: updates.courier || o.courier,
                 timestamp: nowIso,
                 detail,
               },
             ],
+            timeline: [
+              {
+                id: `tl-bulk-${Date.now()}-${o.id}`,
+                type: updates.fulfillmentStatus === 'Fulfilled' ? 'fulfillment' : 'edit',
+                message:
+                  updates.fulfillmentStatus === 'Fulfilled'
+                    ? `${actorName} marked this order as fulfilled.`
+                    : `${actorName} updated this order.`,
+                detail,
+                author: actorName,
+                timestamp: nowIso,
+                source: 'workspace',
+              },
+              ...(o.timeline || []),
+            ],
           };
         }),
       }));
-      notify(`Updated ${orderIds.length} selected order(s).`);
+      notify(
+        updates.fulfillmentStatus === 'Fulfilled'
+          ? `Marked ${orderIds.length} selected order(s) as fulfilled.`
+          : `Updated ${orderIds.length} selected order(s).`
+      );
     },
-    [notify]
+    [currentUser?.fullName, notify]
   );
 
   const handleFulfillOrder = useCallback(
     async (
       orderId: string,
-      payload: { courier: string; trackingNumber: string; trackingUrl?: string; notifyCustomer: boolean }
+      payload: {
+        courier: string;
+        trackingNumber?: string;
+        trackingUrl?: string;
+        notifyCustomer: boolean;
+      }
     ) => {
       const existing = portalState.orders.find((o) => o.id === orderId);
       if (!existing) return;
 
+      const actorName = currentUser?.fullName || 'CS Team';
       const res = await fulfillShopifyOrder(existing.shopifyOrderId, payload);
       const nowIso = new Date().toISOString();
+      const trackingDetail = res.trackingNumber
+        ? `Tracking # ${res.trackingNumber} via ${res.courier}${res.live ? ' (Shopify synced)' : ''}`
+        : `Carrier: ${res.courier}${res.live ? ' (Shopify synced)' : ' (workspace)'}`;
       setPortalState((prev) => ({
         ...prev,
         orders: prev.orders.map((o) =>
@@ -536,8 +615,9 @@ export default function App() {
             ? {
                 ...o,
                 status: 'Shipped',
+                fulfillmentStatus: 'Fulfilled',
                 courier: res.courier,
-                trackingNumber: res.trackingNumber,
+                trackingNumber: res.trackingNumber || o.trackingNumber,
                 trackingUrl: res.trackingUrl || o.trackingUrl,
                 trackingHistory: [
                   ...o.trackingHistory,
@@ -546,8 +626,20 @@ export default function App() {
                     stage: 'Fulfillment created',
                     location: res.courier,
                     timestamp: nowIso,
-                    detail: `Tracking # ${res.trackingNumber}${res.live ? ' (Shopify synced)' : ''}`,
+                    detail: trackingDetail,
                   },
+                ],
+                timeline: [
+                  {
+                    id: `tl-ful-${Date.now()}`,
+                    type: 'fulfillment',
+                    message: `${actorName} marked this order as fulfilled.`,
+                    detail: trackingDetail,
+                    author: actorName,
+                    timestamp: nowIso,
+                    source: res.live ? 'shopify' : 'workspace',
+                  },
+                  ...(o.timeline || []),
                 ],
               }
             : o
@@ -555,7 +647,7 @@ export default function App() {
       }));
       notify(res.message);
     },
-    [portalState.orders, notify]
+    [portalState.orders, currentUser?.fullName, notify]
   );
 
   const handleRefundOrder = useCallback(
@@ -599,11 +691,57 @@ export default function App() {
             ? {
                 ...o,
                 notes: [...o.notes, { id: `n-${Date.now()}`, author, body, createdAt: nowIso }],
+                timeline: [
+                  {
+                    id: `tl-note-${Date.now()}`,
+                    type: 'note',
+                    message: `Note updated by ${author}.`,
+                    detail: body,
+                    author,
+                    timestamp: nowIso,
+                    source: 'workspace',
+                  },
+                  ...(o.timeline || []),
+                ],
               }
             : o
         ),
       }));
+      const target = portalState.orders.find((o) => o.id === orderId);
+      if (target?.shopifyOrderId) {
+        void patchShopifyOrder(target.shopifyOrderId, { note: body }).catch(() => {});
+      }
       notify(`Note added to ${orderId}.`);
+    },
+    [portalState.orders, notify]
+  );
+
+  const handleAddTimelineComment = useCallback(
+    (orderId: string, author: string, body: string) => {
+      const nowIso = new Date().toISOString();
+      setPortalState((prev) => ({
+        ...prev,
+        orders: prev.orders.map((o) =>
+          o.id === orderId
+            ? {
+                ...o,
+                timeline: [
+                  {
+                    id: `tl-cmt-${Date.now()}`,
+                    type: 'comment',
+                    message: `${author} commented`,
+                    detail: body,
+                    author,
+                    timestamp: nowIso,
+                    source: 'workspace',
+                  },
+                  ...(o.timeline || []),
+                ],
+              }
+            : o
+        ),
+      }));
+      notify(`Comment posted to ${orderId} timeline.`);
     },
     [notify]
   );
@@ -650,6 +788,7 @@ export default function App() {
               ? {
                   ...o,
                   status: 'Cancelled',
+                  fulfillmentStatus: restock ? 'Restocked' : o.fulfillmentStatus || 'Unfulfilled',
                   paymentStatus: 'refunded',
                   eta: 'Cancelled',
                   cancelReason: reason,
@@ -662,6 +801,18 @@ export default function App() {
                       timestamp: nowIso,
                       detail: `Reason: ${reason}${restock ? ' · Items restocked' : ''}.`,
                     },
+                  ],
+                  timeline: [
+                    {
+                      id: `tl-cancel-${Date.now()}`,
+                      type: 'cancel',
+                      message: `${currentUser?.fullName || 'CS Team'} cancelled this order.`,
+                      detail: `Reason: ${reason}${restock ? ' · Items restocked' : ''}.`,
+                      author: currentUser?.fullName || 'CS Team',
+                      timestamp: nowIso,
+                      source: 'workspace',
+                    },
+                    ...(o.timeline || []),
                   ],
                 }
               : o
@@ -708,6 +859,8 @@ export default function App() {
         paymentMethod: draft.paymentMethod,
         paymentStatus: draft.paymentMethod === 'COD' ? 'pending' : 'paid',
         status: 'Pending',
+        fulfillmentStatus: 'Unfulfilled',
+        salesChannel: 'Portal Draft',
         shippingAddress: draft.shippingAddress,
         city: draft.city,
         region: draft.region,
@@ -725,6 +878,16 @@ export default function App() {
         ],
         notes: [],
         tags: ['Manual Entry'],
+        timeline: [
+          {
+            id: `tl-new-${Date.now()}`,
+            type: 'system',
+            message: `${currentUser?.fullName || 'CS Team'} created this order manually.`,
+            author: currentUser?.fullName || 'CS Team',
+            timestamp: nowIso,
+            source: 'workspace',
+          },
+        ],
         trackingHistory: [
           {
             id: `t-new-${Date.now()}`,
@@ -1235,6 +1398,8 @@ export default function App() {
       {activeView === 'orders' && (
         <OrdersView
           orders={portalState.orders}
+          inventory={portalState.inventory}
+          currentUser={currentUser}
           selectedOrderId={selectedOrderId}
           onSelectOrder={setSelectedOrderId}
           onUpdateOrder={handleUpdateOrder}
@@ -1242,6 +1407,7 @@ export default function App() {
           onFulfillOrder={handleFulfillOrder}
           onRefundOrder={handleRefundOrder}
           onAddOrderNote={handleAddOrderNote}
+          onAddTimelineComment={handleAddTimelineComment}
           onCancelOrder={handleCancelOrder}
           onCreateOrder={handleCreateOrder}
         />

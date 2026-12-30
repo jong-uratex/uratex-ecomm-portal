@@ -19,6 +19,14 @@ export type OrderStatus =
   | 'Cancelled'
   | 'Returned';
 
+export type FulfillmentStatus =
+  | 'Unfulfilled'
+  | 'Partially fulfilled'
+  | 'Fulfilled'
+  | 'Restocked'
+  | 'Scheduled'
+  | 'On hold';
+
 export type DeliveryRegion = 'Metro Manila' | 'Luzon' | 'Visayas' | 'Mindanao';
 
 export type WarehouseHub =
@@ -72,12 +80,44 @@ export interface OrderRefund {
   createdAt: string;
 }
 
+export interface OrderLineItemProperty {
+  name: string;
+  value: string;
+}
+
+export interface OrderAdditionalDetail {
+  name: string;
+  value: string;
+}
+
+export interface OrderTimelineEvent {
+  id: string;
+  type:
+    | 'comment'
+    | 'payment'
+    | 'fulfillment'
+    | 'email'
+    | 'risk'
+    | 'note'
+    | 'system'
+    | 'refund'
+    | 'cancel'
+    | 'edit';
+  message: string;
+  detail?: string;
+  author?: string;
+  timestamp: string;
+  source?: 'shopify' | 'workspace';
+}
+
 export interface OrderLineItem {
   sku: string;
   name: string;
   variant: string;
   quantity: number;
   unitPricePhp: number;
+  imageUrl?: string;
+  properties?: OrderLineItemProperty[];
 }
 
 export interface TrackingEvent {
@@ -97,12 +137,23 @@ export interface Order {
   createdAt: string;
   deliveredAt?: string;
   totalPhp: number;
+  subtotalPhp?: number;
+  shippingFeePhp?: number;
+  taxPhp?: number;
+  taxesIncluded?: boolean;
+  totalWeightKg?: number;
   refundedPhp?: number;
   refunds?: OrderRefund[];
   paymentMethod: string;
   paymentStatus: 'paid' | 'pending' | 'refunded' | 'partially_refunded';
   status: OrderStatus;
+  fulfillmentStatus?: FulfillmentStatus;
+  salesChannel?: string;
+  shippingMethod?: string;
+  fulfillmentLocation?: string;
+  fulfillBy?: string;
   shippingAddress: string;
+  billingAddress?: string;
   city: string;
   region: DeliveryRegion;
   courier: string;
@@ -110,6 +161,12 @@ export interface Order {
   trackingUrl?: string;
   eta: string;
   cancelReason?: string;
+  confirmationNumber?: string;
+  checkoutId?: string;
+  fraudRisk?: 'Low' | 'Medium' | 'High';
+  customerOrdersCount?: number;
+  additionalDetails?: OrderAdditionalDetail[];
+  timeline?: OrderTimelineEvent[];
   items: OrderLineItem[];
   notes: OrderNote[];
   tags: string[];
@@ -298,6 +355,13 @@ export interface ShopifyCredentialsStatus {
   tokenExpiresIn: number | null;
   tokenExpiresAt: string | null;
   tokenGeneratedAt: string | null;
+  hasRefreshToken?: boolean;
+  refreshTokenSource?: 'shopify' | 'portal' | 'none';
+  refreshTokenPrefix?: string;
+  refreshTokenLast4?: string;
+  refreshTokenIssuedAt?: string | null;
+  lastRefreshedAt?: string | null;
+  refreshCount?: number;
   updatedAt: string | null;
   message?: string;
 }

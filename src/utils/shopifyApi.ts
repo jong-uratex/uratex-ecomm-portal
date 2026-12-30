@@ -1,6 +1,8 @@
 import {
   InventoryItem,
   Order,
+  OrderAdditionalDetail,
+  OrderTimelineEvent,
   PortalState,
   ShopifyCredentialsStatus,
   ShopifyStatusResponse,
@@ -429,7 +431,12 @@ export async function pushShopifyInventory(payload: {
 
 export async function patchShopifyOrder(
   shopifyOrderId: string,
-  payload: { note?: string; tags?: string[]; shippingAddress?: string }
+  payload: {
+    note?: string;
+    tags?: string[];
+    shippingAddress?: string;
+    noteAttributes?: OrderAdditionalDetail[];
+  }
 ): Promise<{ live: boolean; updated: boolean; message: string }> {
   const res = await authFetch(`/api/shopify/orders/${encodeURIComponent(shopifyOrderId)}`, {
     method: 'PATCH',
@@ -500,25 +507,59 @@ export async function refundShopifyOrder(
   };
 }
 
+export async function fetchShopifyOrderEvents(
+  shopifyOrderId: string
+): Promise<{ live: boolean; events: OrderTimelineEvent[]; error?: string }> {
+  try {
+    const res = await authFetch(
+      `/api/shopify/orders/${encodeURIComponent(shopifyOrderId)}/events`
+    );
+    const data = await readJsonSafe<{
+      live?: boolean;
+      events?: OrderTimelineEvent[];
+      error?: string;
+    }>(res);
+    if (!data) {
+      return { live: false, events: [] };
+    }
+    if (!res.ok) {
+      return { live: false, events: [], error: data.error };
+    }
+    return {
+      live: Boolean(data.live),
+      events: Array.isArray(data.events) ? data.events : [],
+    };
+  } catch (err) {
+    return {
+      live: false,
+      events: [],
+      error: err instanceof Error ? err.message : 'Unable to fetch order events.',
+    };
+  }
+}
+
 export async function fulfillShopifyOrder(
   shopifyOrderId: string,
-  payload: { courier: string; trackingNumber: string; trackingUrl?: string; notifyCustomer?: boolean }
+  payload: { courier: string; trackingNumber?: string; trackingUrl?: string; notifyCustomer?: boolean }
 ): Promise<{
   live: boolean;
   fulfilled: boolean;
+  fulfillmentStatus: 'Fulfilled';
   courier: string;
   trackingNumber: string;
   trackingUrl?: string;
   message: string;
 }> {
+  const safeTracking = (payload.trackingNumber || '').trim();
   const res = await authFetch(`/api/shopify/orders/${encodeURIComponent(shopifyOrderId)}/fulfill`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(payload),
+    body: JSON.stringify({ ...payload, trackingNumber: safeTracking }),
   });
   const data = await readJsonSafe<{
     live?: boolean;
     fulfilled?: boolean;
+    fulfillmentStatus?: 'Fulfilled';
     courier?: string;
     trackingNumber?: string;
     trackingUrl?: string;
@@ -529,10 +570,13 @@ export async function fulfillShopifyOrder(
     return {
       live: false,
       fulfilled: true,
+      fulfillmentStatus: 'Fulfilled',
       courier: payload.courier,
-      trackingNumber: payload.trackingNumber,
+      trackingNumber: safeTracking,
       trackingUrl: payload.trackingUrl,
-      message: `Fulfillment ${payload.trackingNumber} saved locally in workspace.`,
+      message: safeTracking
+        ? `Fulfillment ${safeTracking} saved locally in workspace.`
+        : 'Order marked as fulfilled locally in workspace.',
     };
   }
   if (!res.ok) {
@@ -541,10 +585,11 @@ export async function fulfillShopifyOrder(
   return {
     live: Boolean(data.live),
     fulfilled: Boolean(data.fulfilled),
+    fulfillmentStatus: 'Fulfilled',
     courier: data.courier || payload.courier,
-    trackingNumber: data.trackingNumber || payload.trackingNumber,
+    trackingNumber: data.trackingNumber || safeTracking,
     trackingUrl: data.trackingUrl || payload.trackingUrl,
-    message: data.message || 'Fulfillment created.',
+    message: data.message || 'Order marked as fulfilled.',
   };
 }
 
