@@ -21,6 +21,8 @@ import {
   buildSkuReorderForecast,
   buildTicketBreakdowns,
   calculateDashboardKpis,
+  calculateOrderFulfillmentAnalytics,
+  formatDurationHours,
   formatPhp,
   formatShortDate,
   triggerCsvDownload,
@@ -31,9 +33,16 @@ interface AnalyticsViewProps {
   inquiries: InquiryTicket[];
   inventory: InventoryItem[];
   rmaClaims: RmaClaim[];
+  onInspectOrder?: (orderId: string) => void;
 }
 
-export function AnalyticsView({ orders, inquiries, inventory, rmaClaims }: AnalyticsViewProps) {
+export function AnalyticsView({
+  orders,
+  inquiries,
+  inventory,
+  rmaClaims,
+  onInspectOrder,
+}: AnalyticsViewProps) {
   const [rangeDays, setRangeDays] = useState<7 | 30 | 90>(30);
 
   const kpis = useMemo(
@@ -72,6 +81,11 @@ export function AnalyticsView({ orders, inquiries, inventory, rmaClaims }: Analy
   const ticketBreakdowns = useMemo(
     () => buildTicketBreakdowns(inquiries),
     [inquiries]
+  );
+
+  const fulfillmentAnalytics = useMemo(
+    () => calculateOrderFulfillmentAnalytics(orders, inquiries),
+    [orders, inquiries]
   );
 
   const agentStats = useMemo(() => {
@@ -432,6 +446,224 @@ export function AnalyticsView({ orders, inquiries, inventory, rmaClaims }: Analy
           </div>
         </section>
       </div>
+
+      {/* CS Order Response Time & Fulfillment Speed Analytics */}
+      <section className="space-y-4">
+        <div>
+          <h2 className="text-base font-semibold text-slate-900">
+            CS response time &amp; order fulfillment speed
+          </h2>
+          <p className="text-xs text-slate-500 mt-0.5">
+            Measures how fast customer service responds to orders and how long it takes to fulfill them
+          </p>
+        </div>
+
+        <div className="grid grid-cols-2 lg:grid-cols-4 gap-3">
+          <div className="bg-white border border-slate-200 rounded-lg p-4">
+            <p className="text-xs text-slate-500">Avg time to first CS response</p>
+            <p className="text-2xl font-bold text-slate-900 font-mono tabular-nums mt-1">
+              {formatDurationHours(fulfillmentAnalytics.avgFirstResponseHours)}
+            </p>
+            <p className="text-[11px] text-slate-500 mt-1 tabular-nums">
+              Median {formatDurationHours(fulfillmentAnalytics.medianFirstResponseHours)} ·{' '}
+              {fulfillmentAnalytics.measuredResponseCount} orders
+            </p>
+          </div>
+          <div className="bg-white border border-slate-200 rounded-lg p-4">
+            <p className="text-xs text-slate-500">Avg time to fulfill</p>
+            <p className="text-2xl font-bold text-[#0B3B8C] font-mono tabular-nums mt-1">
+              {formatDurationHours(fulfillmentAnalytics.avgFulfillHours)}
+            </p>
+            <p className="text-[11px] text-slate-500 mt-1 tabular-nums">
+              Median {formatDurationHours(fulfillmentAnalytics.medianFulfillHours)} ·{' '}
+              {fulfillmentAnalytics.measuredFulfilledCount} fulfilled
+            </p>
+          </div>
+          <div className="bg-white border border-slate-200 rounded-lg p-4">
+            <p className="text-xs text-slate-500">Fulfilled within 24 hours</p>
+            <p className="text-2xl font-bold text-emerald-700 font-mono tabular-nums mt-1">
+              {fulfillmentAnalytics.within24hPct}%
+            </p>
+            <p className="text-[11px] text-slate-500 mt-1">Target ≥ 80%</p>
+          </div>
+          <div className="bg-white border border-slate-200 rounded-lg p-4">
+            <p className="text-xs text-slate-500">Unfulfilled waiting queue</p>
+            <p className="text-2xl font-bold text-amber-700 font-mono tabular-nums mt-1">
+              {fulfillmentAnalytics.slowestOpen.length}
+            </p>
+            <p className="text-[11px] text-slate-500 mt-1">
+              {fulfillmentAnalytics.slowestOpen.filter((o) => o.isOverdue).length} past SLA target
+            </p>
+          </div>
+        </div>
+
+        <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+          {/* Distribution Buckets */}
+          <div className="bg-white border border-slate-200 rounded-lg p-5 space-y-3">
+            <div>
+              <h3 className="text-sm font-semibold text-slate-900">Time-to-fulfill distribution</h3>
+              <p className="text-xs text-slate-500">Share of fulfilled orders by turnaround bucket</p>
+            </div>
+            <div className="space-y-2.5">
+              {fulfillmentAnalytics.buckets.map((bucket) => (
+                <div key={bucket.label} className="space-y-1">
+                  <div className="flex items-center justify-between text-xs">
+                    <span className="font-medium text-slate-700">{bucket.label}</span>
+                    <span className="font-mono text-slate-600 tabular-nums">
+                      {bucket.count} ({bucket.pct}%)
+                    </span>
+                  </div>
+                  <div className="h-2 bg-slate-100 rounded-full overflow-hidden">
+                    <div
+                      className="h-full bg-[#0B3B8C] rounded-full"
+                      style={{ width: `${Math.max(bucket.count > 0 ? 4 : 0, bucket.pct)}%` }}
+                    />
+                  </div>
+                </div>
+              ))}
+            </div>
+          </div>
+
+          {/* Regional fulfillment speed */}
+          <div className="bg-white border border-slate-200 rounded-lg overflow-hidden">
+            <div className="px-5 py-4 border-b border-slate-200">
+              <h3 className="text-sm font-semibold text-slate-900">Response &amp; fulfill speed by region</h3>
+              <p className="text-xs text-slate-500">Average hours from order placed</p>
+            </div>
+            <table className="w-full text-xs">
+              <thead className="bg-slate-50 border-b border-slate-200 text-slate-500 font-medium">
+                <tr>
+                  <th className="text-left px-5 py-2.5">Region</th>
+                  <th className="text-right px-3 py-2.5">Fulfilled</th>
+                  <th className="text-right px-3 py-2.5">Avg Response</th>
+                  <th className="text-right px-5 py-2.5">Avg Fulfill</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-slate-100">
+                {fulfillmentAnalytics.byRegion.map((row) => (
+                  <tr key={row.region}>
+                    <td className="px-5 py-2.5 font-medium text-slate-900">{row.region}</td>
+                    <td className="px-3 py-2.5 text-right font-mono tabular-nums text-slate-700">
+                      {row.fulfilledCount}
+                    </td>
+                    <td className="px-3 py-2.5 text-right font-mono tabular-nums text-slate-700">
+                      {formatDurationHours(row.avgFirstResponseHours)}
+                    </td>
+                    <td className="px-5 py-2.5 text-right font-mono tabular-nums font-semibold text-slate-900">
+                      {formatDurationHours(row.avgFulfillHours)}
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        </div>
+
+        <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+          {/* CS Agent handling scorecard */}
+          <div className="bg-white border border-slate-200 rounded-lg overflow-hidden">
+            <div className="px-5 py-4 border-b border-slate-200">
+              <h3 className="text-sm font-semibold text-slate-900">Order handling by CS agent / team</h3>
+              <p className="text-xs text-slate-500">Tracked from order comments, notes, and fulfillments</p>
+            </div>
+            <div className="overflow-x-auto">
+              <table className="w-full text-xs">
+                <thead className="bg-slate-50 border-b border-slate-200 text-slate-500 font-medium">
+                  <tr>
+                    <th className="text-left px-5 py-2.5">Agent / Team</th>
+                    <th className="text-right px-3 py-2.5">Fulfilled</th>
+                    <th className="text-right px-3 py-2.5">Avg Response</th>
+                    <th className="text-right px-5 py-2.5">Avg Fulfill</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-100">
+                  {fulfillmentAnalytics.byAgent.length === 0 ? (
+                    <tr>
+                      <td colSpan={4} className="px-5 py-6 text-center text-slate-400">
+                        No fulfillment activity recorded yet.
+                      </td>
+                    </tr>
+                  ) : (
+                    fulfillmentAnalytics.byAgent.map((row) => (
+                      <tr key={row.agent}>
+                        <td className="px-5 py-2.5 font-medium text-slate-900">{row.agent}</td>
+                        <td className="px-3 py-2.5 text-right font-mono tabular-nums text-slate-700">
+                          {row.fulfilledCount}
+                        </td>
+                        <td className="px-3 py-2.5 text-right font-mono tabular-nums text-slate-700">
+                          {formatDurationHours(row.avgFirstResponseHours)}
+                        </td>
+                        <td className="px-5 py-2.5 text-right font-mono tabular-nums font-semibold text-slate-900">
+                          {formatDurationHours(row.avgFulfillHours)}
+                        </td>
+                      </tr>
+                    ))
+                  )}
+                </tbody>
+              </table>
+            </div>
+          </div>
+
+          {/* Slowest unfulfilled open orders */}
+          <div className="bg-white border border-slate-200 rounded-lg overflow-hidden">
+            <div className="px-5 py-4 border-b border-slate-200">
+              <h3 className="text-sm font-semibold text-slate-900">Oldest unfulfilled orders</h3>
+              <p className="text-xs text-slate-500">Orders waiting longest for dispatch</p>
+            </div>
+            <div className="overflow-x-auto">
+              <table className="w-full text-xs">
+                <thead className="bg-slate-50 border-b border-slate-200 text-slate-500 font-medium">
+                  <tr>
+                    <th className="text-left px-5 py-2.5">Order</th>
+                    <th className="text-left px-3 py-2.5">Region</th>
+                    <th className="text-right px-3 py-2.5">Waiting</th>
+                    <th className="text-right px-5 py-2.5">SLA</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-100">
+                  {fulfillmentAnalytics.slowestOpen.length === 0 ? (
+                    <tr>
+                      <td colSpan={4} className="px-5 py-6 text-center text-emerald-700">
+                        All orders are fulfilled.
+                      </td>
+                    </tr>
+                  ) : (
+                    fulfillmentAnalytics.slowestOpen.map((row) => (
+                      <tr key={row.orderId}>
+                        <td className="px-5 py-2.5">
+                          {onInspectOrder ? (
+                            <button
+                              type="button"
+                              onClick={() => onInspectOrder(row.orderId)}
+                              className="font-mono font-semibold text-[#0B3B8C] hover:underline"
+                            >
+                              {row.orderId}
+                            </button>
+                          ) : (
+                            <span className="font-mono font-semibold text-slate-900">{row.orderId}</span>
+                          )}
+                          <p className="text-[11px] text-slate-500">{row.customerName}</p>
+                        </td>
+                        <td className="px-3 py-2.5 text-slate-600">{row.region}</td>
+                        <td className="px-3 py-2.5 text-right font-mono tabular-nums text-slate-900">
+                          {formatDurationHours(row.waitingHours)}
+                        </td>
+                        <td
+                          className={`px-5 py-2.5 text-right font-semibold ${
+                            row.isOverdue ? 'text-rose-700' : 'text-amber-700'
+                          }`}
+                        >
+                          {row.isOverdue ? 'Overdue' : `≤ ${formatDurationHours(row.targetHours)}`}
+                        </td>
+                      </tr>
+                    ))
+                  )}
+                </tbody>
+              </table>
+            </div>
+          </div>
+        </div>
+      </section>
     </div>
   );
 }

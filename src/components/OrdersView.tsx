@@ -1,5 +1,5 @@
 import { FormEvent, useMemo, useState } from 'react';
-import { Download, Plus, Search, Truck, X } from 'lucide-react';
+import { Download, Plus, Printer, Search, Truck, Upload, X } from 'lucide-react';
 import { COURIERS } from '../data/seedData';
 import {
   AuthUser,
@@ -7,7 +7,9 @@ import {
   FulfillmentStatus,
   InventoryItem,
   Order,
+  OrderFulfillmentItem,
   OrderStatus,
+  ShopifyStatusResponse,
 } from '../types/portal';
 import {
   buildCsvDocument,
@@ -19,6 +21,8 @@ import {
   triggerCsvDownload,
 } from '../utils/portalLogic';
 import { hasPermission } from '../utils/rbac';
+import { BulkTrackingCsvModal } from './order-detail/BulkTrackingCsvModal';
+import { DispatchManifestModal } from './order-detail/DispatchManifestModal';
 import { ShopifyOrderDetailView } from './ShopifyOrderDetailView';
 import {
   FulfillmentStatusLabel,
@@ -61,6 +65,7 @@ interface OrdersViewProps {
       trackingNumber?: string;
       trackingUrl?: string;
       notifyCustomer: boolean;
+      lineItems?: OrderFulfillmentItem[];
     }
   ) => Promise<void>;
   onRefundOrder: (
@@ -83,6 +88,8 @@ interface OrdersViewProps {
     unitPricePhp: number;
     paymentMethod: string;
   }) => void;
+  shopifyStatus?: ShopifyStatusResponse | null;
+  onOpenSettings?: () => void;
 }
 
 const FULFILLMENT_TABS: Array<FulfillmentStatus | 'All'> = [
@@ -107,6 +114,8 @@ export function OrdersView({
   onAddTimelineComment,
   onCancelOrder,
   onCreateOrder,
+  shopifyStatus,
+  onOpenSettings,
 }: OrdersViewProps) {
   const canEdit = hasPermission(currentUser, 'orders:edit');
   const canFulfill = hasPermission(currentUser, 'orders:fulfill');
@@ -116,17 +125,52 @@ export function OrdersView({
   const [fulfillmentFilter, setFulfillmentFilter] = useState<FulfillmentStatus | 'All'>('All');
   const [statusFilter, setStatusFilter] = useState<OrderStatus | 'All'>('All');
   const [regionFilter, setRegionFilter] = useState<DeliveryRegion | 'All'>('All');
+  const [yearFilter, setYearFilter] = useState<string>('All');
+  const [sortOrder, setSortOrder] = useState<'newest' | 'oldest'>('newest');
   const [showCreateModal, setShowCreateModal] = useState(false);
+  const [showBulkCsvModal, setShowBulkCsvModal] = useState(false);
+  const [showManifestModal, setShowManifestModal] = useState(false);
   const [selectedIds, setSelectedIds] = useState<string[]>([]);
   const [bulkCourier, setBulkCourier] = useState<string>(COURIERS[0]);
   const [fulfillingId, setFulfillingId] = useState<string | null>(null);
   const [page, setPage] = useState(1);
   const PAGE_SIZE = 50;
 
-  const filtered = useMemo(
-    () => filterOrders(orders, query, statusFilter, regionFilter, fulfillmentFilter),
-    [orders, query, statusFilter, regionFilter, fulfillmentFilter]
-  );
+  const { yearOptions, dateSpan } = useMemo(() => {
+    const counts = new Map<string, number>();
+    let oldestIso = '';
+    let newestIso = '';
+    for (const o of orders) {
+      const iso = o.createdAt || '';
+      if (iso && iso.length >= 4) {
+        const yr = iso.slice(0, 4);
+        if (/^\d{4}$/.test(yr)) {
+          counts.set(yr, (counts.get(yr) || 0) + 1);
+        }
+        if (!oldestIso || iso < oldestIso) oldestIso = iso;
+        if (!newestIso || iso > newestIso) newestIso = iso;
+      }
+    }
+    const years = Array.from(counts.entries())
+      .sort((a, b) => b[0].localeCompare(a[0]))
+      .map(([year, count]) => ({ year, count }));
+    return {
+      yearOptions: years,
+      dateSpan: oldestIso && newestIso ? { oldestIso, newestIso } : null,
+    };
+  }, [orders]);
+
+  const filtered = useMemo(() => {
+    const base = filterOrders(orders, query, statusFilter, regionFilter, fulfillmentFilter);
+    const byYear =
+      yearFilter === 'All'
+        ? base
+        : base.filter((o) => (o.createdAt || '').startsWith(yearFilter));
+    return [...byYear].sort((a, b) => {
+      const cmp = (a.createdAt || '').localeCompare(b.createdAt || '');
+      return sortOrder === 'oldest' ? cmp : -cmp;
+    });
+  }, [orders, query, statusFilter, regionFilter, fulfillmentFilter, yearFilter, sortOrder]);
 
   const fulfillmentCounts = useMemo(() => {
     const counts: Record<string, number> = {
@@ -297,6 +341,16 @@ export function OrdersView({
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
+          {canFulfill && (
+            <button
+              type="button"
+              onClick={() => setShowBulkCsvModal(true)}
+              className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium text-slate-700 bg-white border border-slate-200 rounded-lg hover:bg-slate-50 transition-colors whitespace-nowrap shrink-0"
+            >
+              <Upload className="w-3.5 h-3.5" />
+              Bulk tracking CSV
+            </button>
+          )}
           {canExport && (
             <>
               <button
@@ -349,6 +403,16 @@ export function OrdersView({
             </button>
           </div>
           <div className="flex flex-wrap items-center gap-2">
+            {(canFulfill || canEdit) && (
+              <button
+                type="button"
+                onClick={() => setShowManifestModal(true)}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-slate-800 bg-white border border-slate-200 rounded-md hover:bg-slate-50"
+              >
+                <Printer className="w-3.5 h-3.5" />
+                Print manifest
+              </button>
+            )}
             {canFulfill && (
               <button
                 type="button"
@@ -416,8 +480,32 @@ export function OrdersView({
         </div>
       )}
 
-      {/* Search, Order Status & Region Filters */}
-      <div className="flex flex-col sm:flex-row gap-3">
+      {/* 60-Day Shopify Scope Warning */}
+      {shopifyStatus?.hasReadAllOrdersScope === false && (
+        <div className="px-4 py-3 bg-amber-50 border border-amber-200 rounded-lg flex flex-col sm:flex-row sm:items-center justify-between gap-3 text-xs text-amber-900">
+          <div className="space-y-0.5">
+            <p className="font-semibold">
+              Older orders (2023–2025) are restricted by Shopify&apos;s 60-day default scope
+            </p>
+            <p className="text-amber-800 leading-relaxed">
+              Your current access token does not include <span className="font-mono font-semibold">read_all_orders</span>.
+              Enable <span className="font-mono">read_all_orders</span> in your Shopify app settings, regenerate the token in Settings, then click <span className="font-semibold">Sync Shopify</span> to pull all orders from 2023 to 2026.
+            </p>
+          </div>
+          {onOpenSettings && (
+            <button
+              type="button"
+              onClick={onOpenSettings}
+              className="px-3 py-1.5 text-xs font-semibold text-amber-900 bg-white border border-amber-300 rounded-md hover:bg-amber-100 whitespace-nowrap shrink-0 self-start sm:self-center"
+            >
+              Open Settings
+            </button>
+          )}
+        </div>
+      )}
+
+      {/* Search, Order Status, Region, Year & Sort Filters */}
+      <div className="flex flex-col lg:flex-row gap-2.5">
         <div className="relative flex-1">
           <Search className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
           <label htmlFor="order-search-input" className="sr-only">
@@ -435,45 +523,103 @@ export function OrdersView({
             className="w-full pl-9 pr-3 py-2 text-sm bg-white border border-slate-200 rounded-lg focus:outline-none focus:ring-2 focus:ring-[#0B3B8C]/20 focus:border-[#0B3B8C]"
           />
         </div>
-        <label htmlFor="order-status-select" className="sr-only">
-          Filter by order status
-        </label>
-        <select
-          id="order-status-select"
-          value={statusFilter}
-          onChange={(e) => {
-            setStatusFilter(e.target.value as OrderStatus | 'All');
-            setPage(1);
-          }}
-          className="px-3 py-2 text-sm bg-white border border-slate-200 rounded-lg text-slate-700 focus:outline-none focus:ring-2 focus:ring-[#0B3B8C]/20 focus:border-[#0B3B8C]"
-        >
-          <option value="All">All order statuses</option>
-          <option value="Pending">Pending</option>
-          <option value="Processing">Processing</option>
-          <option value="Shipped">Shipped</option>
-          <option value="Delivered">Delivered</option>
-          <option value="Cancelled">Cancelled</option>
-          <option value="Returned">Returned</option>
-        </select>
-        <label htmlFor="order-region-select" className="sr-only">
-          Filter by delivery region
-        </label>
-        <select
-          id="order-region-select"
-          value={regionFilter}
-          onChange={(e) => {
-            setRegionFilter(e.target.value as DeliveryRegion | 'All');
-            setPage(1);
-          }}
-          className="px-3 py-2 text-sm bg-white border border-slate-200 rounded-lg text-slate-700 focus:outline-none focus:ring-2 focus:ring-[#0B3B8C]/20 focus:border-[#0B3B8C]"
-        >
-          <option value="All">All regions</option>
-          <option value="Metro Manila">Metro Manila</option>
-          <option value="Luzon">Luzon</option>
-          <option value="Visayas">Visayas</option>
-          <option value="Mindanao">Mindanao</option>
-        </select>
+        <div className="flex flex-wrap sm:flex-nowrap gap-2">
+          <label htmlFor="order-year-select" className="sr-only">
+            Filter by order year
+          </label>
+          <select
+            id="order-year-select"
+            value={yearFilter}
+            onChange={(e) => {
+              setYearFilter(e.target.value);
+              setPage(1);
+            }}
+            className="px-3 py-2 text-sm bg-white border border-slate-200 rounded-lg text-slate-700 focus:outline-none focus:ring-2 focus:ring-[#0B3B8C]/20 focus:border-[#0B3B8C]"
+          >
+            <option value="All">All years ({orders.length.toLocaleString('en-US')})</option>
+            {yearOptions.map((y) => (
+              <option key={y.year} value={y.year}>
+                {y.year} ({y.count.toLocaleString('en-US')})
+              </option>
+            ))}
+          </select>
+          <label htmlFor="order-sort-select" className="sr-only">
+            Sort orders by date
+          </label>
+          <select
+            id="order-sort-select"
+            value={sortOrder}
+            onChange={(e) => {
+              setSortOrder(e.target.value as 'newest' | 'oldest');
+              setPage(1);
+            }}
+            className="px-3 py-2 text-sm bg-white border border-slate-200 rounded-lg text-slate-700 focus:outline-none focus:ring-2 focus:ring-[#0B3B8C]/20 focus:border-[#0B3B8C]"
+          >
+            <option value="newest">Newest first</option>
+            <option value="oldest">Oldest first</option>
+          </select>
+          <label htmlFor="order-status-select" className="sr-only">
+            Filter by order status
+          </label>
+          <select
+            id="order-status-select"
+            value={statusFilter}
+            onChange={(e) => {
+              setStatusFilter(e.target.value as OrderStatus | 'All');
+              setPage(1);
+            }}
+            className="px-3 py-2 text-sm bg-white border border-slate-200 rounded-lg text-slate-700 focus:outline-none focus:ring-2 focus:ring-[#0B3B8C]/20 focus:border-[#0B3B8C]"
+          >
+            <option value="All">All statuses</option>
+            <option value="Pending">Pending</option>
+            <option value="Processing">Processing</option>
+            <option value="Shipped">Shipped</option>
+            <option value="Delivered">Delivered</option>
+            <option value="Cancelled">Cancelled</option>
+            <option value="Returned">Returned</option>
+          </select>
+          <label htmlFor="order-region-select" className="sr-only">
+            Filter by delivery region
+          </label>
+          <select
+            id="order-region-select"
+            value={regionFilter}
+            onChange={(e) => {
+              setRegionFilter(e.target.value as DeliveryRegion | 'All');
+              setPage(1);
+            }}
+            className="px-3 py-2 text-sm bg-white border border-slate-200 rounded-lg text-slate-700 focus:outline-none focus:ring-2 focus:ring-[#0B3B8C]/20 focus:border-[#0B3B8C]"
+          >
+            <option value="All">All regions</option>
+            <option value="Metro Manila">Metro Manila</option>
+            <option value="Luzon">Luzon</option>
+            <option value="Visayas">Visayas</option>
+            <option value="Mindanao">Mindanao</option>
+          </select>
+        </div>
       </div>
+
+      {dateSpan && (
+        <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-slate-500">
+          <span>
+            Loaded <span className="font-semibold text-slate-700 tabular-nums">{orders.length.toLocaleString('en-US')}</span> orders spanning{' '}
+            <span className="font-medium text-slate-700">{formatShortDate(dateSpan.oldestIso)}</span> to{' '}
+            <span className="font-medium text-slate-700">{formatShortDate(dateSpan.newestIso)}</span>
+          </span>
+          {sortOrder === 'newest' && orders.length > PAGE_SIZE && (
+            <button
+              type="button"
+              onClick={() => {
+                setSortOrder('oldest');
+                setPage(1);
+              }}
+              className="text-[#0B3B8C] font-medium hover:underline"
+            >
+              Jump to very first order
+            </button>
+          )}
+        </div>
+      )}
 
       {/* Orders Table */}
       <div className="bg-white border border-slate-200 rounded-lg overflow-hidden">
@@ -616,7 +762,15 @@ export function OrdersView({
               {Math.min(safePage * PAGE_SIZE, filtered.length)} of{' '}
               {filtered.length.toLocaleString('en-PH')} orders
             </span>
-            <div className="flex items-center gap-2">
+            <div className="flex items-center gap-1.5">
+              <button
+                type="button"
+                disabled={safePage <= 1}
+                onClick={() => setPage(1)}
+                className="px-2.5 py-1.5 font-medium bg-white border border-slate-200 rounded-md hover:bg-slate-100 disabled:opacity-50"
+              >
+                First
+              </button>
               <button
                 type="button"
                 disabled={safePage <= 1}
@@ -625,7 +779,7 @@ export function OrdersView({
               >
                 Previous
               </button>
-              <span className="tabular-nums font-medium text-slate-800">
+              <span className="px-2 tabular-nums font-medium text-slate-800">
                 Page {safePage} of {totalPages}
               </span>
               <button
@@ -636,10 +790,46 @@ export function OrdersView({
               >
                 Next
               </button>
+              <button
+                type="button"
+                disabled={safePage >= totalPages}
+                onClick={() => setPage(totalPages)}
+                className="px-2.5 py-1.5 font-medium bg-white border border-slate-200 rounded-md hover:bg-slate-100 disabled:opacity-50"
+              >
+                Last
+              </button>
             </div>
           </div>
         )}
       </div>
+
+      {/* Bulk Tracking CSV Modal */}
+      {showBulkCsvModal && canFulfill && (
+        <BulkTrackingCsvModal
+          orders={orders}
+          onClose={() => setShowBulkCsvModal(false)}
+          onApplyRows={async (rows) => {
+            for (const row of rows) {
+              if (!row.matchedOrderId) continue;
+              await onFulfillOrder(row.matchedOrderId, {
+                courier: row.courier || 'Uratex Dedicated Fleet',
+                trackingNumber: row.trackingNumber,
+                trackingUrl: row.trackingUrl || undefined,
+                notifyCustomer: true,
+              });
+            }
+          }}
+        />
+      )}
+
+      {/* Printable Daily Dispatch Manifest Modal */}
+      {showManifestModal && selectedOrderObjects.length > 0 && (
+        <DispatchManifestModal
+          orders={selectedOrderObjects}
+          preparedBy={currentUser?.fullName || 'Operations Team'}
+          onClose={() => setShowManifestModal(false)}
+        />
+      )}
 
       {/* Manual Order Modal */}
       {showCreateModal && canEdit && (

@@ -4,7 +4,11 @@ import {
   ORDERS_TABLE_SPEC,
   runStatementsInBatches,
 } from '../../_shared/d1Tables';
-import { extractClientMeta, recordSecurityEventSafe } from '../../_shared/securityLog';
+import {
+  extractClientMeta,
+  recordSecurityEventSafe,
+  upsertWebhookStatusD1,
+} from '../../_shared/securityLog';
 import {
   CfPagesContext,
   getShopifyConfig,
@@ -71,6 +75,8 @@ export const onRequestPost = async (context: CfPagesContext) => {
   const eventId = `wh-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
   const receivedAt = new Date().toISOString();
   let syncedResource: 'order' | 'product' | 'event' = 'event';
+  let status: 'synced' | 'failed' | 'ignored' = 'ignored';
+  let errorMessage = '';
 
   if (context.env.DB) {
     const db = context.env.DB;
@@ -89,6 +95,7 @@ export const onRequestPost = async (context: CfPagesContext) => {
         const stmts = buildTableUpsertStatements(db, ORDERS_TABLE_SPEC, [normalizedOrder], receivedAt);
         await runStatementsInBatches(db, stmts);
         syncedResource = 'order';
+        status = 'synced';
       } else if (topic.startsWith('products/')) {
         const normalizedVariants = normalizeShopifyProductVariants(parsed);
         if (normalizedVariants.length > 0) {
@@ -100,34 +107,54 @@ export const onRequestPost = async (context: CfPagesContext) => {
           );
           await runStatementsInBatches(db, stmts);
           syncedResource = 'product';
+          status = 'synced';
         }
       }
-    } catch {
+    } catch (err) {
       // Keep webhook HTTP 200 so Shopify doesn't retry-storm once event is durably logged
       syncedResource = 'event';
+      status = 'failed';
+      errorMessage = (err instanceof Error ? err.message : 'Failed to sync webhook into D1 table.').slice(0, 240);
+    }
+
+    try {
+      await upsertWebhookStatusD1(db, eventId, {
+        status,
+        syncedResource,
+        ...(errorMessage ? { errorMessage } : {}),
+        retryCount: 0,
+      });
+    } catch {
+      // Non-blocking
     }
 
     await recordSecurityEventSafe(db, {
       traffic: {
-        type: 'webhook_ok',
+        type: status === 'failed' ? 'webhook_rejected' : 'webhook_ok',
         ip: meta.ip,
         country: meta.country,
         city: meta.city,
         method: meta.method,
         path: meta.path,
-        status: 200,
+        status: status === 'failed' ? 500 : 200,
         actor: shopDomain || 'shopify',
-        message: `Received verified Shopify webhook "${topic}"${orderRef ? ` for ${orderRef}` : ''}${syncedResource !== 'event' ? ` (synced ${syncedResource})` : ''}.`,
+        message:
+          status === 'failed'
+            ? `Webhook "${topic}" logged but failed to sync (${errorMessage}).`
+            : `Received verified Shopify webhook "${topic}"${orderRef ? ` for ${orderRef}` : ''}${syncedResource !== 'event' ? ` (synced ${syncedResource})` : ''}.`,
         userAgent: meta.userAgent,
         referer: meta.referer,
       },
       audit: {
         category: 'shopify',
-        severity: 'info',
+        severity: status === 'failed' ? 'warning' : 'info',
         actor: shopDomain || 'shopify-webhook',
         ip: meta.ip,
-        action: `Webhook ${topic}`,
-        detail: `Ref ${orderRef || 'n/a'} · synced=${syncedResource}`,
+        action: status === 'failed' ? `Webhook sync failed (${topic})` : `Webhook ${topic}`,
+        detail:
+          status === 'failed'
+            ? `Ref ${orderRef || 'n/a'} · error=${errorMessage}`
+            : `Ref ${orderRef || 'n/a'} · synced=${syncedResource}`,
       },
     });
   }
@@ -137,7 +164,9 @@ export const onRequestPost = async (context: CfPagesContext) => {
     id: eventId,
     topic,
     orderRef,
+    status,
     syncedResource,
+    errorMessage: errorMessage || undefined,
     persistedToD1: Boolean(context.env.DB),
     receivedAt,
   });

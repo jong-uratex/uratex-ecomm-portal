@@ -97,6 +97,24 @@ export async function changeOwnPassword(
   return { message: data?.message || 'Password updated.' };
 }
 
+export async function updateOwnProfile(payload: {
+  fullName: string;
+  email: string;
+}): Promise<{ user: AuthUser; message: string }> {
+  const res = await authFetch('/api/auth/profile', {
+    method: 'PATCH',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+  });
+  const data = await readJson<{ updated?: boolean; user?: AuthUser; message?: string; error?: string }>(
+    res
+  );
+  if (!res.ok || data?.error || !data?.user) {
+    throw new Error(data?.error || 'Unable to update your account details.');
+  }
+  return { user: data.user, message: data.message || 'Account details updated.' };
+}
+
 export async function fetchRbacConfig(): Promise<RbacConfig> {
   const res = await authFetch('/api/roles');
   const data = await readJson<{ config?: RbacConfig; error?: string }>(res);

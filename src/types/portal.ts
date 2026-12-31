@@ -102,7 +102,10 @@ export interface OrderTimelineEvent {
     | 'system'
     | 'refund'
     | 'cancel'
-    | 'edit';
+    | 'edit'
+    | 'rma'
+    | 'inquiry'
+    | 'tracking';
   message: string;
   detail?: string;
   author?: string;
@@ -110,11 +113,38 @@ export interface OrderTimelineEvent {
   source?: 'shopify' | 'workspace';
 }
 
+export interface OrderFulfillmentItem {
+  sku: string;
+  name: string;
+  quantity: number;
+}
+
+export interface OrderFulfillmentRecord {
+  id: string;
+  createdAt: string;
+  courier: string;
+  trackingNumber: string;
+  trackingUrl?: string;
+  location?: string;
+  notifyCustomer: boolean;
+  fulfilledBy: string;
+  items: OrderFulfillmentItem[];
+}
+
+export interface TrackingExceptionInfo {
+  code: 'Failed Delivery' | 'Address Issue' | 'Courier Delay' | 'Damaged in Transit' | 'Other';
+  note: string;
+  flaggedAt: string;
+  flaggedBy: string;
+  resolvedAt?: string;
+}
+
 export interface OrderLineItem {
   sku: string;
   name: string;
   variant: string;
   quantity: number;
+  fulfilledQty?: number;
   unitPricePhp: number;
   imageUrl?: string;
   properties?: OrderLineItemProperty[];
@@ -167,6 +197,9 @@ export interface Order {
   customerOrdersCount?: number;
   additionalDetails?: OrderAdditionalDetail[];
   timeline?: OrderTimelineEvent[];
+  fulfillments?: OrderFulfillmentRecord[];
+  trackingException?: TrackingExceptionInfo;
+  replacementForOrderId?: string;
   items: OrderLineItem[];
   notes: OrderNote[];
   tags: string[];
@@ -213,6 +246,7 @@ export interface RmaClaim {
   reason: string;
   pickupDate?: string;
   replacementTracking?: string;
+  replacementOrderId?: string;
   resolutionNotes: string;
   assignee: string;
   createdAt: string;
@@ -303,6 +337,11 @@ export interface WebhookEventSummary {
   shopifyDomain: string;
   orderRef: string;
   receivedAt: string;
+  status?: 'synced' | 'failed' | 'ignored';
+  syncedResource?: 'order' | 'product' | 'event';
+  errorMessage?: string;
+  retryCount?: number;
+  lastRetriedAt?: string;
 }
 
 export interface InventoryItem {
@@ -333,6 +372,8 @@ export interface ShopifyStatusResponse {
   storeDomain: string;
   apiVersion: string;
   webhookSecretConfigured?: boolean;
+  hasReadAllOrdersScope?: boolean | null;
+  tokenScope?: string;
   shopName?: string;
   currency?: string;
   timezone?: string;

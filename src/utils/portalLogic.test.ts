@@ -18,14 +18,17 @@ import {
   calculateAverageResolutionHours,
   calculateDashboardKpis,
   calculateOrderBreakdown,
+  calculateOrderFulfillmentAnalytics,
   calculateRefundSummary,
   calculateSlaState,
   computeAuditVariances,
   escapeCsvCell,
   filterInquiries,
   filterOrders,
+  formatDurationHours,
   getAvailableStock,
   getFulfillmentStatus,
+  getOrderSlaInfo,
   getStockHealth,
   groupTimelineByDate,
 } from './portalLogic';
@@ -324,4 +327,91 @@ test('calculateOrderBreakdown and buildOrderTimeline produce accurate totals and
   const groups = groupTimelineByDate(timeline, new Date('2026-12-29T12:00:00.000Z').getTime());
   assert.equal(groups[0].label, 'Today');
 });
+
+test('getOrderSlaInfo, formatDurationHours, and calculateOrderFulfillmentAnalytics compute SLA and CS speed metrics', () => {
+  assert.equal(formatDurationHours(0.5), '30m');
+  assert.equal(formatDurationHours(4.2), '4.2h');
+  assert.equal(formatDurationHours(72), '3.0d');
+  assert.equal(formatDurationHours(null), '—');
+
+  const nowMs = new Date('2026-12-30T12:00:00.000Z').getTime();
+  const baseOrder = INITIAL_ORDERS[0];
+  const overdueOrder = {
+    ...baseOrder,
+    id: '#URX-TEST-1',
+    region: 'Metro Manila' as const,
+    status: 'Processing' as const,
+    fulfillmentStatus: 'Unfulfilled' as const,
+    createdAt: '2026-12-27T00:00:00.000Z',
+    deliveredAt: undefined,
+    trackingException: undefined,
+    notes: [
+      {
+        id: 'n1',
+        author: 'Ana Reyes',
+        body: 'Called customer to confirm schedule.',
+        createdAt: '2026-12-27T02:00:00.000Z',
+      },
+    ],
+    timeline: [],
+    fulfillments: [],
+  };
+  assert.equal(getOrderSlaInfo(overdueOrder, nowMs).state, 'Overdue');
+
+  const flaggedOrder = {
+    ...overdueOrder,
+    id: '#URX-TEST-2',
+    trackingException: {
+      code: 'Address Issue' as const,
+      note: 'Missing unit number',
+      flaggedAt: '2026-12-29T01:00:00.000Z',
+      flaggedBy: 'Ana Reyes',
+    },
+  };
+  assert.equal(getOrderSlaInfo(flaggedOrder, nowMs).state, 'Exception');
+
+  const fulfilledOrder = {
+    ...baseOrder,
+    id: '#URX-TEST-3',
+    status: 'Shipped' as const,
+    fulfillmentStatus: 'Fulfilled' as const,
+    createdAt: '2026-12-29T00:00:00.000Z',
+    notes: [],
+    timeline: [
+      {
+        id: 'tl1',
+        type: 'fulfillment' as const,
+        message: 'Fulfilled',
+        author: 'Ben Cruz',
+        timestamp: '2026-12-29T06:00:00.000Z',
+      },
+    ],
+    fulfillments: [
+      {
+        id: 'f1',
+        createdAt: '2026-12-29T06:00:00.000Z',
+        courier: 'LBC Express',
+        trackingNumber: 'LBC-1',
+        notifyCustomer: true,
+        fulfilledBy: 'Ben Cruz',
+        items: [{ sku: 'SKU-1', name: 'Mattress', quantity: 1 }],
+      },
+    ],
+  };
+
+  const analytics = calculateOrderFulfillmentAnalytics(
+    [overdueOrder, fulfilledOrder],
+    [],
+    nowMs
+  );
+  assert.equal(analytics.measuredFulfilledCount, 1);
+  assert.equal(analytics.avgFulfillHours, 6);
+  assert.equal(analytics.within24hPct, 100);
+  assert.equal(analytics.measuredResponseCount, 2);
+  assert.equal(analytics.avgFirstResponseHours, 4);
+  assert.equal(analytics.slowestOpen.length, 1);
+  assert.equal(analytics.slowestOpen[0].orderId, '#URX-TEST-1');
+  assert.ok(analytics.byAgent.some((a) => a.agent === 'Ben Cruz' && a.fulfilledCount === 1));
+});
+
 

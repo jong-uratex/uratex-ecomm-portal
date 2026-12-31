@@ -198,6 +198,7 @@ export interface ShopifySyncPageResponse {
   inventory?: InventoryItem[];
   nextPageInfo?: string | null;
   hasMore?: boolean;
+  hasReadAllOrdersScope?: boolean | null;
   ordersNextPageInfo?: string | null;
   ordersHasMore?: boolean;
   productsNextPageInfo?: string | null;
@@ -208,6 +209,8 @@ export async function triggerShopifySync(options?: {
   resource?: 'orders' | 'products' | 'both';
   pageInfo?: string | null;
   limit?: number;
+  createdAtMin?: string;
+  createdAtMax?: string;
 }): Promise<ShopifySyncPageResponse> {
   const res = await authFetch('/api/shopify/sync', {
     method: 'POST',
@@ -216,6 +219,8 @@ export async function triggerShopifySync(options?: {
       resource: options?.resource || 'both',
       pageInfo: options?.pageInfo || undefined,
       limit: options?.limit || 250,
+      createdAtMin: !options?.pageInfo ? options?.createdAtMin : undefined,
+      createdAtMax: !options?.pageInfo ? options?.createdAtMax : undefined,
     }),
   });
   const data = await readJsonSafe<ShopifySyncPageResponse & { error?: string }>(res);
@@ -243,6 +248,8 @@ export async function triggerShopifySync(options?: {
     inventory: Array.isArray(data.inventory) ? data.inventory : [],
     nextPageInfo: data.nextPageInfo || null,
     hasMore: Boolean(data.hasMore),
+    hasReadAllOrdersScope:
+      data.hasReadAllOrdersScope === undefined ? null : data.hasReadAllOrdersScope,
     ordersNextPageInfo: data.ordersNextPageInfo || null,
     ordersHasMore: Boolean(data.ordersHasMore),
     productsNextPageInfo: data.productsNextPageInfo || null,
@@ -251,30 +258,37 @@ export async function triggerShopifySync(options?: {
 }
 
 export async function syncAllShopifyData(
-  onProgress?: (label: string) => void
+  onProgress?: (label: string) => void,
+  options?: { createdAtMin?: string; createdAtMax?: string; skipProducts?: boolean }
 ): Promise<{
   live: boolean;
   syncedAt: string;
   orders: Partial<Order>[];
   inventory: InventoryItem[];
   productsCount: number;
+  hasReadAllOrdersScope: boolean | null;
+  oldestOrderDate: string | null;
+  newestOrderDate: string | null;
   message: string;
 }> {
-  const MAX_ORDER_PAGES = 40; // Up to 10,000 orders (matches D1 chunk cap)
+  const MAX_ORDER_PAGES = 400; // Up to 100,000 orders across 2023–2026+
   const MAX_PRODUCT_PAGES = 20; // Up to 5,000 products
 
   onProgress?.('Syncing orders...');
-  const allOrders: Partial<Order>[] = [];
+  const orderMap = new Map<string, Partial<Order>>();
   let orderCursor: string | null = null;
   let orderPage = 0;
   let syncedAt = new Date().toISOString();
   let ordersTruncated = false;
+  let hasReadAllOrdersScope: boolean | null = null;
 
   while (orderPage < MAX_ORDER_PAGES) {
     const page = await triggerShopifySync({
       resource: 'orders',
       pageInfo: orderCursor,
       limit: 250,
+      createdAtMin: options?.createdAtMin,
+      createdAtMax: options?.createdAtMax,
     });
     if (!page.live) {
       return {
@@ -283,15 +297,24 @@ export async function syncAllShopifyData(
         orders: [],
         inventory: [],
         productsCount: 0,
+        hasReadAllOrdersScope: null,
+        oldestOrderDate: null,
+        newestOrderDate: null,
         message: page.message,
       };
     }
     if (page.syncedAt) syncedAt = page.syncedAt;
+    if (page.hasReadAllOrdersScope !== undefined) {
+      hasReadAllOrdersScope = page.hasReadAllOrdersScope;
+    }
     if (Array.isArray(page.orders)) {
-      allOrders.push(...page.orders);
+      for (const ord of page.orders) {
+        const key = String(ord.id || ord.shopifyOrderId || '');
+        if (key) orderMap.set(key, ord);
+      }
     }
     orderPage += 1;
-    onProgress?.(`Syncing orders (${allOrders.length})...`);
+    onProgress?.(`Syncing orders (${orderMap.size.toLocaleString('en-US')})...`);
 
     if (!page.hasMore || !page.nextPageInfo || page.nextPageInfo === orderCursor) {
       break;
@@ -302,7 +325,13 @@ export async function syncAllShopifyData(
     }
   }
 
-  onProgress?.('Syncing products...');
+  const allOrders = Array.from(orderMap.values()).sort((a, b) =>
+    String(b.createdAt || '').localeCompare(String(a.createdAt || ''))
+  );
+  const newestOrderDate = allOrders.length > 0 ? String(allOrders[0].createdAt || '') || null : null;
+  const oldestOrderDate =
+    allOrders.length > 0 ? String(allOrders[allOrders.length - 1].createdAt || '') || null : null;
+
   const allInventory: InventoryItem[] = [];
   let productsCount = 0;
   let productCursor: string | null = null;
@@ -310,42 +339,57 @@ export async function syncAllShopifyData(
   let productsWarning = '';
   let productsTruncated = false;
 
-  while (productPage < MAX_PRODUCT_PAGES) {
-    try {
-      const page = await triggerShopifySync({
-        resource: 'products',
-        pageInfo: productCursor,
-        limit: 250,
-      });
-      if (!page.live) break;
-      if (Array.isArray(page.inventory)) {
-        allInventory.push(...page.inventory);
-      }
-      productsCount += Number(page.productsCount || 0);
-      productPage += 1;
-      onProgress?.(`Syncing SKUs (${allInventory.length})...`);
+  if (!options?.skipProducts) {
+    onProgress?.('Syncing products...');
+    while (productPage < MAX_PRODUCT_PAGES) {
+      try {
+        const page = await triggerShopifySync({
+          resource: 'products',
+          pageInfo: productCursor,
+          limit: 250,
+        });
+        if (!page.live) break;
+        if (Array.isArray(page.inventory)) {
+          allInventory.push(...page.inventory);
+        }
+        productsCount += Number(page.productsCount || 0);
+        productPage += 1;
+        onProgress?.(`Syncing SKUs (${allInventory.length})...`);
 
-      if (!page.hasMore || !page.nextPageInfo || page.nextPageInfo === productCursor) {
+        if (!page.hasMore || !page.nextPageInfo || page.nextPageInfo === productCursor) {
+          break;
+        }
+        productCursor = page.nextPageInfo;
+        if (productPage === MAX_PRODUCT_PAGES) {
+          productsTruncated = true;
+        }
+      } catch (err) {
+        productsWarning = err instanceof Error ? err.message : 'Unable to sync products.';
         break;
       }
-      productCursor = page.nextPageInfo;
-      if (productPage === MAX_PRODUCT_PAGES) {
-        productsTruncated = true;
-      }
-    } catch (err) {
-      productsWarning = err instanceof Error ? err.message : 'Unable to sync products.';
-      break;
     }
   }
 
-  const orderNote = ordersTruncated ? `${allOrders.length} orders (cap reached)` : `${allOrders.length} orders`;
+  const rangeNote =
+    oldestOrderDate && newestOrderDate
+      ? ` (${oldestOrderDate.slice(0, 10)} to ${newestOrderDate.slice(0, 10)})`
+      : '';
+  const orderNote = ordersTruncated
+    ? `${allOrders.length.toLocaleString('en-US')} orders${rangeNote} (cap reached)`
+    : `${allOrders.length.toLocaleString('en-US')} orders${rangeNote}`;
+  const scopeNote =
+    hasReadAllOrdersScope === false
+      ? ' Note: Shopify only sends the last 60 days until read_all_orders is enabled in your Shopify app and the token is regenerated.'
+      : '';
   const skuNote = productsTruncated
     ? `${productsCount} products / ${allInventory.length} SKUs (cap reached)`
     : `${productsCount} products (${allInventory.length} SKUs)`;
 
-  const message = productsWarning
-    ? `Synced ALL ${orderNote} from Shopify (products skipped: ${productsWarning}).`
-    : `Synced ALL ${orderNote} and ${skuNote} from Shopify.`;
+  const message = options?.skipProducts
+    ? `Synced ${orderNote} from Shopify.${scopeNote}`
+    : productsWarning
+      ? `Synced ${orderNote} from Shopify (products skipped: ${productsWarning}).${scopeNote}`
+      : `Synced ${orderNote} and ${skuNote} from Shopify.${scopeNote}`;
 
   return {
     live: true,
@@ -353,6 +397,9 @@ export async function syncAllShopifyData(
     orders: allOrders,
     inventory: allInventory,
     productsCount,
+    hasReadAllOrdersScope,
+    oldestOrderDate,
+    newestOrderDate,
     message,
   };
 }
@@ -540,11 +587,17 @@ export async function fetchShopifyOrderEvents(
 
 export async function fulfillShopifyOrder(
   shopifyOrderId: string,
-  payload: { courier: string; trackingNumber?: string; trackingUrl?: string; notifyCustomer?: boolean }
+  payload: {
+    courier: string;
+    trackingNumber?: string;
+    trackingUrl?: string;
+    notifyCustomer?: boolean;
+    lineItems?: Array<{ sku: string; name?: string; quantity: number }>;
+  }
 ): Promise<{
   live: boolean;
   fulfilled: boolean;
-  fulfillmentStatus: 'Fulfilled';
+  fulfillmentStatus: 'Fulfilled' | 'Partially fulfilled';
   courier: string;
   trackingNumber: string;
   trackingUrl?: string;
@@ -559,18 +612,20 @@ export async function fulfillShopifyOrder(
   const data = await readJsonSafe<{
     live?: boolean;
     fulfilled?: boolean;
-    fulfillmentStatus?: 'Fulfilled';
+    fulfillmentStatus?: 'Fulfilled' | 'Partially fulfilled';
     courier?: string;
     trackingNumber?: string;
     trackingUrl?: string;
     message?: string;
     error?: string;
   }>(res);
+  const fallbackStatus =
+    payload.lineItems && payload.lineItems.length > 0 ? 'Partially fulfilled' : 'Fulfilled';
   if (!data) {
     return {
       live: false,
       fulfilled: true,
-      fulfillmentStatus: 'Fulfilled',
+      fulfillmentStatus: fallbackStatus,
       courier: payload.courier,
       trackingNumber: safeTracking,
       trackingUrl: payload.trackingUrl,
@@ -585,11 +640,65 @@ export async function fulfillShopifyOrder(
   return {
     live: Boolean(data.live),
     fulfilled: Boolean(data.fulfilled),
-    fulfillmentStatus: 'Fulfilled',
+    fulfillmentStatus: data.fulfillmentStatus || fallbackStatus,
     courier: data.courier || payload.courier,
     trackingNumber: data.trackingNumber || safeTracking,
     trackingUrl: data.trackingUrl || payload.trackingUrl,
     message: data.message || 'Order marked as fulfilled.',
+  };
+}
+
+export interface WebhookLogSummary {
+  total: number;
+  synced: number;
+  failed: number;
+  ignored: number;
+}
+
+export async function fetchWebhookLog(): Promise<{
+  d1Bound: boolean;
+  events: WebhookEventSummary[];
+  summary: WebhookLogSummary;
+}> {
+  const res = await authFetch('/api/shopify/webhooks/log');
+  const data = await readJsonSafe<{
+    d1Bound?: boolean;
+    events?: WebhookEventSummary[];
+    summary?: WebhookLogSummary;
+    error?: string;
+  }>(res);
+  if (!res.ok || data?.error) {
+    throw new Error(data?.error || 'Unable to load webhook retry log.');
+  }
+  return {
+    d1Bound: Boolean(data?.d1Bound),
+    events: Array.isArray(data?.events) ? data.events : [],
+    summary: data?.summary || { total: 0, synced: 0, failed: 0, ignored: 0 },
+  };
+}
+
+export async function retryWebhookEvent(payload: {
+  id?: string;
+  retryAllFailed?: boolean;
+}): Promise<{ retried: number; succeeded: number; failed: number }> {
+  const res = await authFetch('/api/shopify/webhooks/retry', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+  });
+  const data = await readJsonSafe<{
+    retried?: number;
+    succeeded?: number;
+    failed?: number;
+    error?: string;
+  }>(res);
+  if (!res.ok || data?.error) {
+    throw new Error(data?.error || 'Unable to retry webhook.');
+  }
+  return {
+    retried: Number(data?.retried || 0),
+    succeeded: Number(data?.succeeded || 0),
+    failed: Number(data?.failed || 0),
   };
 }
 

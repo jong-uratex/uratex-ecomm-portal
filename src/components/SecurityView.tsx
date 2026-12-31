@@ -17,10 +17,14 @@ import { escapeCsvCell, formatDateTime } from '../utils/portalLogic';
 import {
   AuditCategory,
   AuditSeverity,
+  ActiveSessionView,
   BlockedIpEntry,
   blockIpAddress,
   clearLiveTrafficLog,
+  fetchActiveSessions,
   fetchSecurityOverview,
+  revokeSession,
+  revokeUserSessions,
   SecurityAuditEntry,
   SecurityLoggingMode,
   SecuritySettings,
@@ -34,7 +38,7 @@ interface SecurityViewProps {
   onNotify: (message: string) => void;
 }
 
-type SecurityTab = 'traffic' | 'audit';
+type SecurityTab = 'traffic' | 'audit' | 'sessions';
 
 function formatRelativeTime(iso: string): string {
   const then = Date.parse(iso);
@@ -57,6 +61,10 @@ function hitTypeLabel(type: TrafficHitType): string {
       return 'Failed Login';
     case 'login_blocked':
       return 'Deactivated';
+    case 'login_throttled':
+      return 'Locked Out';
+    case 'session_revoked':
+      return 'Session Revoked';
     case 'blocked_ip':
       return 'Blocked IP';
     case 'webhook_ok':
@@ -126,6 +134,7 @@ export function SecurityView({ onNotify }: SecurityViewProps) {
   const [traffic, setTraffic] = useState<TrafficHit[]>([]);
   const [auditLog, setAuditLog] = useState<SecurityAuditEntry[]>([]);
   const [blockedIps, setBlockedIps] = useState<BlockedIpEntry[]>([]);
+  const [sessions, setSessions] = useState<ActiveSessionView[]>([]);
   const [settings, setSettings] = useState<SecuritySettings>({
     loggingMode: 'security_only',
     updatedAt: '',
@@ -159,12 +168,16 @@ export function SecurityView({ onNotify }: SecurityViewProps) {
     else setLoading(true);
     setError(null);
     try {
-      const data = await fetchSecurityOverview();
+      const [data, sessionRes] = await Promise.all([
+        fetchSecurityOverview(),
+        fetchActiveSessions().catch(() => ({ d1Bound: false, sessions: [] })),
+      ]);
       setD1Bound(data.d1Bound);
       setTraffic(data.traffic);
       setAuditLog(data.auditLog);
       setBlockedIps(data.blockedIps);
       setSettings(data.settings);
+      setSessions(sessionRes.sessions);
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Unable to load security overview.');
     } finally {
@@ -172,6 +185,32 @@ export function SecurityView({ onNotify }: SecurityViewProps) {
       setRefreshing(false);
     }
   }, []);
+
+  const handleRevokeSession = async (sessionId: string) => {
+    setBusyAction(`sess:${sessionId}`);
+    try {
+      const updated = await revokeSession(sessionId);
+      setSessions(updated);
+      onNotify('Session signed out remotely.');
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : 'Unable to revoke session.');
+    } finally {
+      setBusyAction(null);
+    }
+  };
+
+  const handleRevokeUserSessions = async (userId: string, fullName: string) => {
+    setBusyAction(`user:${userId}`);
+    try {
+      const updated = await revokeUserSessions(userId);
+      setSessions(updated);
+      onNotify(`Signed out other sessions for ${fullName}.`);
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : 'Unable to revoke user sessions.');
+    } finally {
+      setBusyAction(null);
+    }
+  };
 
   useEffect(() => {
     void loadData(false);
@@ -359,6 +398,17 @@ export function SecurityView({ onNotify }: SecurityViewProps) {
             }`}
           >
             Audit Log <span className="text-slate-400 tabular-nums ml-1">{auditLog.length}</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => setActiveTab('sessions')}
+            className={`px-3.5 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap ${
+              activeTab === 'sessions'
+                ? 'bg-white text-slate-900 shadow-xs border border-slate-200/80'
+                : 'text-slate-600 hover:text-slate-900'
+            }`}
+          >
+            Active Sessions <span className="text-slate-400 tabular-nums ml-1">{sessions.length}</span>
           </button>
         </div>
 
@@ -785,7 +835,7 @@ export function SecurityView({ onNotify }: SecurityViewProps) {
             )}
           </div>
         </div>
-      ) : (
+      ) : activeTab === 'audit' ? (
         /* Audit Log Tab */
         <div className="space-y-4">
           <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
@@ -888,6 +938,98 @@ export function SecurityView({ onNotify }: SecurityViewProps) {
                         </td>
                         <td className="px-4 py-3 text-slate-600 min-w-[240px]">
                           {entry.detail}
+                        </td>
+                      </tr>
+                    ))
+                  )}
+                </tbody>
+              </table>
+            </div>
+          </div>
+        </div>
+      ) : null}
+
+      {activeTab === 'sessions' && (
+        <div className="space-y-4">
+          <p className="text-xs text-slate-600 max-w-4xl leading-relaxed">
+            View every active signed-in session across the portal. Revoke individual devices or sign
+            out all other sessions for a teammate immediately. Failed sign-in attempts automatically
+            lock temporarily after 5 tries in 15 minutes.
+          </p>
+          <div className="bg-white border border-slate-200 rounded-lg overflow-hidden">
+            <div className="overflow-x-auto">
+              <table className="w-full text-xs">
+                <thead className="bg-slate-50 border-b border-slate-200 text-slate-500 font-medium">
+                  <tr>
+                    <th className="text-left px-4 py-2.5">User</th>
+                    <th className="text-left px-3 py-2.5">IP &amp; Location</th>
+                    <th className="text-left px-3 py-2.5">Browser / Device</th>
+                    <th className="text-left px-3 py-2.5">Signed In</th>
+                    <th className="text-left px-3 py-2.5">Expires</th>
+                    <th className="text-right px-4 py-2.5">Actions</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-100">
+                  {sessions.length === 0 ? (
+                    <tr>
+                      <td colSpan={6} className="px-4 py-10 text-center text-slate-500">
+                        No active sessions found.
+                      </td>
+                    </tr>
+                  ) : (
+                    sessions.map((sess) => (
+                      <tr key={sess.sessionId} className={sess.isCurrent ? 'bg-blue-50/40' : 'bg-white'}>
+                        <td className="px-4 py-3 whitespace-nowrap">
+                          <p className="font-semibold text-slate-900">
+                            {sess.fullName}
+                            {sess.isCurrent && (
+                              <span className="ml-2 text-[11px] font-medium text-[#0B3B8C]">
+                                (This session)
+                              </span>
+                            )}
+                          </p>
+                          <p className="text-[11px] text-slate-500">
+                            {sess.email} · {sess.role}
+                          </p>
+                        </td>
+                        <td className="px-3 py-3 whitespace-nowrap font-mono text-slate-700">
+                          <p>{sess.ip}</p>
+                          {(sess.city || sess.country) && (
+                            <p className="font-sans text-[11px] text-slate-500">
+                              {[sess.city, sess.country].filter(Boolean).join(', ')}
+                            </p>
+                          )}
+                        </td>
+                        <td className="px-3 py-3 text-slate-600 max-w-[260px] truncate" title={sess.userAgent}>
+                          {sess.userAgent || 'Browser session'}
+                        </td>
+                        <td className="px-3 py-3 whitespace-nowrap text-slate-600 tabular-nums">
+                          {formatDateTime(sess.createdAt)}
+                        </td>
+                        <td className="px-3 py-3 whitespace-nowrap text-slate-600 tabular-nums">
+                          {formatDateTime(sess.expiresAt)}
+                        </td>
+                        <td className="px-4 py-3 text-right whitespace-nowrap">
+                          <div className="inline-flex items-center gap-3">
+                            <button
+                              type="button"
+                              disabled={busyAction === `user:${sess.userId}`}
+                              onClick={() => void handleRevokeUserSessions(sess.userId, sess.fullName)}
+                              className="text-slate-600 hover:text-slate-900 font-medium disabled:opacity-50"
+                            >
+                              Sign out others
+                            </button>
+                            {!sess.isCurrent && (
+                              <button
+                                type="button"
+                                disabled={busyAction === `sess:${sess.sessionId}`}
+                                onClick={() => void handleRevokeSession(sess.sessionId)}
+                                className="text-rose-700 hover:underline font-semibold disabled:opacity-50"
+                              >
+                                Revoke
+                              </button>
+                            )}
+                          </div>
                         </td>
                       </tr>
                     ))

@@ -1,19 +1,24 @@
 import {
+  findUserByEmailD1,
   AuthEnv,
   createSessionD1,
   DEFAULT_ADMIN_SEED,
   ensureSeedAdminD1,
-  findUserByEmailD1,
   hashPassword,
+  hashSessionToken,
   normalizeEmail,
   readRbacConfigD1,
   toPublicUser,
   verifyPassword,
 } from '../../_shared/auth';
 import {
+  checkLoginThrottleD1,
+  clearLoginAttemptsD1,
   extractClientMeta,
   isIpBlockedD1,
+  recordFailedLoginAttemptD1,
   recordSecurityEventSafe,
+  recordSessionMetaD1,
 } from '../../_shared/securityLog';
 import { CfPagesContext, jsonResponse } from '../../_shared/shopify';
 
@@ -84,6 +89,52 @@ export const onRequestPost = async (context: CfPagesContext<AuthEnv>) => {
     return jsonResponse({ error: 'Please enter both your email address and password.' }, 400);
   }
 
+  // Enforce brute-force lockout per IP + email
+  try {
+    const throttle = await checkLoginThrottleD1(context.env.DB, meta.ip, email);
+    if (throttle.locked) {
+      await recordSecurityEventSafe(context.env.DB, {
+        traffic: {
+          type: 'login_throttled',
+          ip: meta.ip,
+          country: meta.country,
+          city: meta.city,
+          method: meta.method,
+          path: meta.path,
+          status: 429,
+          actor: email,
+          message: `Temporarily locked sign-in for "${email}" after repeated failed attempts.`,
+          userAgent: meta.userAgent,
+          referer: meta.referer,
+        },
+        audit: {
+          category: 'firewall',
+          severity: 'warning',
+          actor: email,
+          ip: meta.ip,
+          action: 'Login temporarily locked',
+          detail: `Exceeded failed login threshold (${throttle.attempts} attempts). Retry in ${throttle.retryAfterSec}s.`,
+        },
+      });
+      const mins = Math.max(1, Math.ceil(throttle.retryAfterSec / 60));
+      return new Response(
+        JSON.stringify({
+          error: `Too many failed sign-in attempts. Please wait ${mins} minute${mins === 1 ? '' : 's'} and try again.`,
+          retryAfterSec: throttle.retryAfterSec,
+        }),
+        {
+          status: 429,
+          headers: {
+            'Content-Type': 'application/json',
+            'Retry-After': String(throttle.retryAfterSec),
+          },
+        }
+      );
+    }
+  } catch {
+    // Non-blocking if throttle table read fails
+  }
+
   try {
     await ensureSeedAdminD1(context.env);
     let user = await findUserByEmailD1(context.env.DB, email);
@@ -121,30 +172,48 @@ export const onRequestPost = async (context: CfPagesContext<AuthEnv>) => {
     }
 
     if (!user || !valid) {
+      let lockedNow = false;
+      try {
+        const nextThrottle = await recordFailedLoginAttemptD1(context.env.DB, meta.ip, email);
+        lockedNow = nextThrottle.locked;
+      } catch {
+        // Non-blocking
+      }
       await recordSecurityEventSafe(context.env.DB, {
         traffic: {
-          type: 'login_failed',
+          type: lockedNow ? 'login_throttled' : 'login_failed',
           ip: meta.ip,
           country: meta.country,
           city: meta.city,
           method: meta.method,
           path: meta.path,
-          status: 401,
+          status: lockedNow ? 429 : 401,
           actor: email,
-          message: `Attempted a failed login using "${email}".`,
+          message: lockedNow
+            ? `Account "${email}" locked after repeated failed sign-ins.`
+            : `Attempted a failed login using "${email}".`,
           userAgent: meta.userAgent,
           referer: meta.referer,
         },
         audit: {
           category: 'auth',
-          severity: 'warning',
+          severity: lockedNow ? 'critical' : 'warning',
           actor: email,
           ip: meta.ip,
-          action: 'Failed login attempt',
-          detail: `Invalid credentials submitted for ${email}.`,
+          action: lockedNow ? 'Account temporarily locked' : 'Failed login attempt',
+          detail: lockedNow
+            ? `Reached max failed attempts for ${email} from ${meta.ip}.`
+            : `Invalid credentials submitted for ${email}.`,
         },
       });
-      return jsonResponse({ error: 'Invalid email address or password.' }, 401);
+      return jsonResponse(
+        {
+          error: lockedNow
+            ? 'Too many failed sign-in attempts. Sign-in is temporarily locked for 15 minutes.'
+            : 'Invalid email address or password.',
+        },
+        lockedNow ? 429 : 401
+      );
     }
     if (!user.isActive) {
       await recordSecurityEventSafe(context.env.DB, {
@@ -178,7 +247,19 @@ export const onRequestPost = async (context: CfPagesContext<AuthEnv>) => {
       .bind(nowIso, nowIso, user.id)
       .run();
 
+    try {
+      await clearLoginAttemptsD1(context.env.DB, meta.ip, email);
+    } catch {
+      // Non-blocking
+    }
+
     const session = await createSessionD1(context.env.DB, user.id);
+    try {
+      const tokenHash = await hashSessionToken(session.token);
+      await recordSessionMetaD1(context.env.DB, tokenHash.slice(0, 16), meta);
+    } catch {
+      // Non-blocking
+    }
     const updatedUser = { ...user, lastLoginAt: nowIso, updatedAt: nowIso };
     const rbacConfig = await readRbacConfigD1(context.env.DB);
     const publicUser = toPublicUser(updatedUser, rbacConfig);

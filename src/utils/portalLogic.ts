@@ -935,3 +935,340 @@ export function triggerCsvDownload(filename: string, csvContent: string): void {
   document.body.removeChild(link);
   URL.revokeObjectURL(url);
 }
+
+export type OrderDeliverySlaState = 'On Track' | 'At Risk' | 'Overdue' | 'Exception' | 'Delivered';
+
+export interface OrderSlaInfo {
+  state: OrderDeliverySlaState;
+  elapsedHours: number;
+  targetHours: number;
+  remainingHours: number;
+}
+
+const REGION_SLA_HOURS: Record<DeliveryRegion, number> = {
+  'Metro Manila': 48,
+  Luzon: 96,
+  Visayas: 144,
+  Mindanao: 168,
+};
+
+export function getOrderSlaInfo(order: Order, nowMs = Date.now()): OrderSlaInfo {
+  const targetHours = REGION_SLA_HOURS[order.region] || 96;
+  const startMs = new Date(order.createdAt).getTime();
+  const safeStart = Number.isFinite(startMs) ? startMs : nowMs;
+
+  if (order.status === 'Delivered') {
+    const deliveredMs = order.deliveredAt ? new Date(order.deliveredAt).getTime() : nowMs;
+    const elapsed = Math.max(0.5, (deliveredMs - safeStart) / HOUR_MS);
+    return {
+      state: 'Delivered',
+      elapsedHours: Number(elapsed.toFixed(1)),
+      targetHours,
+      remainingHours: Number((targetHours - elapsed).toFixed(1)),
+    };
+  }
+
+  if (order.trackingException && !order.trackingException.resolvedAt) {
+    const elapsed = Math.max(0, (nowMs - safeStart) / HOUR_MS);
+    return {
+      state: 'Exception',
+      elapsedHours: Number(elapsed.toFixed(1)),
+      targetHours,
+      remainingHours: Number((targetHours - elapsed).toFixed(1)),
+    };
+  }
+
+  const elapsed = Math.max(0, (nowMs - safeStart) / HOUR_MS);
+  const remaining = targetHours - elapsed;
+  let state: OrderDeliverySlaState = 'On Track';
+  if (remaining < 0) state = 'Overdue';
+  else if (remaining <= targetHours * 0.25) state = 'At Risk';
+
+  return {
+    state,
+    elapsedHours: Number(elapsed.toFixed(1)),
+    targetHours,
+    remainingHours: Number(remaining.toFixed(1)),
+  };
+}
+
+export function formatDurationHours(hours: number | null | undefined): string {
+  if (hours == null || !Number.isFinite(hours) || hours < 0) return '—';
+  if (hours < 1) {
+    return `${Math.max(1, Math.round(hours * 60))}m`;
+  }
+  if (hours < 48) {
+    return `${hours.toFixed(hours < 10 ? 1 : 0)}h`;
+  }
+  const days = hours / 24;
+  return `${days.toFixed(1)}d`;
+}
+
+export interface AgentFulfillmentMetric {
+  agent: string;
+  ordersHandled: number;
+  fulfilledCount: number;
+  avgFirstResponseHours: number | null;
+  avgFulfillHours: number | null;
+  fastestFulfillHours: number | null;
+  slowestFulfillHours: number | null;
+}
+
+export interface FulfillmentDurationBucket {
+  label: string;
+  count: number;
+  pct: number;
+}
+
+export interface SlowUnfulfilledOrder {
+  orderId: string;
+  customerName: string;
+  region: DeliveryRegion;
+  fulfillmentStatus: FulfillmentStatus;
+  waitingHours: number;
+  targetHours: number;
+  isOverdue: boolean;
+}
+
+export interface OrderFulfillmentAnalytics {
+  measuredFulfilledCount: number;
+  measuredResponseCount: number;
+  avgFirstResponseHours: number | null;
+  medianFirstResponseHours: number | null;
+  avgFulfillHours: number | null;
+  medianFulfillHours: number | null;
+  within24hPct: number;
+  buckets: FulfillmentDurationBucket[];
+  byRegion: Array<{
+    region: DeliveryRegion;
+    fulfilledCount: number;
+    avgFulfillHours: number | null;
+    avgFirstResponseHours: number | null;
+  }>;
+  byAgent: AgentFulfillmentMetric[];
+  slowestOpen: SlowUnfulfilledOrder[];
+}
+
+function medianOf(values: number[]): number | null {
+  if (values.length === 0) return null;
+  const sorted = [...values].sort((a, b) => a - b);
+  const mid = Math.floor(sorted.length / 2);
+  return sorted.length % 2 === 1 ? sorted[mid] : (sorted[mid - 1] + sorted[mid]) / 2;
+}
+
+function averageOf(values: number[]): number | null {
+  if (values.length === 0) return null;
+  return values.reduce((sum, v) => sum + v, 0) / values.length;
+}
+
+export function calculateOrderFulfillmentAnalytics(
+  orders: Order[],
+  inquiries: InquiryTicket[] = [],
+  nowMs = Date.now()
+): OrderFulfillmentAnalytics {
+  const inquiriesByOrder = new Map<string, InquiryTicket[]>();
+  for (const ticket of inquiries) {
+    if (!ticket.orderId) continue;
+    const key = ticket.orderId.toLowerCase();
+    const list = inquiriesByOrder.get(key) || [];
+    list.push(ticket);
+    inquiriesByOrder.set(key, list);
+  }
+
+  const fulfillHoursList: number[] = [];
+  const responseHoursList: number[] = [];
+  const regionMap = new Map<
+    DeliveryRegion,
+    { fulfill: number[]; response: number[]; fulfilledCount: number }
+  >();
+  const agentMap = new Map<
+    string,
+    { handled: Set<string>; fulfill: number[]; response: number[]; fulfilledCount: number }
+  >();
+  const slowestOpen: SlowUnfulfilledOrder[] = [];
+
+  for (const order of orders) {
+    if (order.status === 'Cancelled') continue;
+    const startMs = new Date(order.createdAt).getTime();
+    if (!Number.isFinite(startMs)) continue;
+
+    // 1. First CS response time: earliest staff comment, note, inquiry agent reply, or fulfillment action
+    const candidateResponses: Array<{ ms: number; actor: string }> = [];
+    for (const note of order.notes || []) {
+      const ms = new Date(note.createdAt).getTime();
+      if (Number.isFinite(ms) && ms >= startMs) {
+        candidateResponses.push({ ms, actor: note.author || 'Staff' });
+      }
+    }
+    for (const ev of order.timeline || []) {
+      if (ev.type === 'comment' || ev.type === 'note' || ev.type === 'fulfillment' || ev.type === 'rma') {
+        const ms = new Date(ev.timestamp).getTime();
+        if (Number.isFinite(ms) && ms >= startMs) {
+          candidateResponses.push({ ms, actor: ev.author || 'Staff' });
+        }
+      }
+    }
+    const linkedTickets = inquiriesByOrder.get(order.id.toLowerCase()) || [];
+    for (const ticket of linkedTickets) {
+      for (const msg of ticket.messages || []) {
+        if (msg.senderRole === 'agent' || msg.senderRole === 'internal') {
+          const ms = new Date(msg.createdAt).getTime();
+          if (Number.isFinite(ms) && ms >= startMs) {
+            candidateResponses.push({ ms, actor: msg.senderName || ticket.assignee || 'CS Agent' });
+          }
+        }
+      }
+    }
+    candidateResponses.sort((a, b) => a.ms - b.ms);
+    const firstResp = candidateResponses[0];
+    const responseHours = firstResp ? Math.max(0.05, (firstResp.ms - startMs) / HOUR_MS) : null;
+
+    // 2. Time to fulfill
+    const fStatus = getFulfillmentStatus(order);
+    let fulfilledMs: number | null = null;
+    let fulfilledActor = '';
+
+    if (order.fulfillments && order.fulfillments.length > 0) {
+      const sorted = [...order.fulfillments].sort((a, b) => a.createdAt.localeCompare(b.createdAt));
+      const ms = new Date(sorted[0].createdAt).getTime();
+      if (Number.isFinite(ms) && ms >= startMs) {
+        fulfilledMs = ms;
+        fulfilledActor = sorted[0].fulfilledBy || 'Operations';
+      }
+    }
+    if (fulfilledMs === null) {
+      const tlFulfill = (order.timeline || []).find((ev) => ev.type === 'fulfillment');
+      if (tlFulfill) {
+        const ms = new Date(tlFulfill.timestamp).getTime();
+        if (Number.isFinite(ms) && ms >= startMs) {
+          fulfilledMs = ms;
+          fulfilledActor = tlFulfill.author || 'Operations';
+        }
+      }
+    }
+    if (fulfilledMs === null && (fStatus === 'Fulfilled' || order.status === 'Shipped' || order.status === 'Delivered')) {
+      const dispatchEvent = (order.trackingHistory || []).find((t) =>
+        /dispatch|shipped|picked up|in transit|fulfilled|delivered/i.test(t.stage)
+      );
+      if (dispatchEvent) {
+        const ms = new Date(dispatchEvent.timestamp).getTime();
+        if (Number.isFinite(ms) && ms >= startMs) {
+          fulfilledMs = ms;
+          fulfilledActor = order.courier || 'Operations';
+        }
+      } else if (order.deliveredAt) {
+        const ms = new Date(order.deliveredAt).getTime();
+        if (Number.isFinite(ms) && ms >= startMs) {
+          fulfilledMs = ms;
+          fulfilledActor = order.courier || 'Operations';
+        }
+      }
+    }
+
+    const fulfillHours = fulfilledMs !== null ? Math.max(0.1, (fulfilledMs - startMs) / HOUR_MS) : null;
+
+    const regEntry = regionMap.get(order.region) || { fulfill: [], response: [], fulfilledCount: 0 };
+    if (responseHours !== null) {
+      responseHoursList.push(responseHours);
+      regEntry.response.push(responseHours);
+    }
+    if (fulfillHours !== null) {
+      fulfillHoursList.push(fulfillHours);
+      regEntry.fulfill.push(fulfillHours);
+      regEntry.fulfilledCount += 1;
+    }
+    regionMap.set(order.region, regEntry);
+
+    if (firstResp?.actor) {
+      const ag = agentMap.get(firstResp.actor) || {
+        handled: new Set<string>(),
+        fulfill: [],
+        response: [],
+        fulfilledCount: 0,
+      };
+      ag.handled.add(order.id);
+      if (responseHours !== null) ag.response.push(responseHours);
+      agentMap.set(firstResp.actor, ag);
+    }
+    if (fulfillHours !== null) {
+      const actorName = fulfilledActor || firstResp?.actor || 'CS / Fulfillment';
+      const ag = agentMap.get(actorName) || {
+        handled: new Set<string>(),
+        fulfill: [],
+        response: [],
+        fulfilledCount: 0,
+      };
+      ag.handled.add(order.id);
+      ag.fulfill.push(fulfillHours);
+      ag.fulfilledCount += 1;
+      agentMap.set(actorName, ag);
+    }
+
+    if (fStatus === 'Unfulfilled' || fStatus === 'Partially fulfilled') {
+      const sla = getOrderSlaInfo(order, nowMs);
+      slowestOpen.push({
+        orderId: order.id,
+        customerName: order.customerName,
+        region: order.region,
+        fulfillmentStatus: fStatus,
+        waitingHours: sla.elapsedHours,
+        targetHours: sla.targetHours,
+        isOverdue: sla.remainingHours < 0,
+      });
+    }
+  }
+
+  const bucketDefs = [
+    { label: 'Under 4h', min: 0, max: 4 },
+    { label: '4h – 12h', min: 4, max: 12 },
+    { label: '12h – 24h', min: 12, max: 24 },
+    { label: '24h – 48h', min: 24, max: 48 },
+    { label: 'Over 48h', min: 48, max: Infinity },
+  ];
+  const buckets: FulfillmentDurationBucket[] = bucketDefs.map((b) => {
+    const count = fulfillHoursList.filter((h) => h >= b.min && h < b.max).length;
+    return {
+      label: b.label,
+      count,
+      pct: fulfillHoursList.length > 0 ? Math.round((count / fulfillHoursList.length) * 100) : 0,
+    };
+  });
+
+  const within24hCount = fulfillHoursList.filter((h) => h <= 24).length;
+  const regions: DeliveryRegion[] = ['Metro Manila', 'Luzon', 'Visayas', 'Mindanao'];
+
+  const byAgent: AgentFulfillmentMetric[] = Array.from(agentMap.entries())
+    .map(([agent, data]) => ({
+      agent,
+      ordersHandled: data.handled.size,
+      fulfilledCount: data.fulfilledCount,
+      avgFirstResponseHours: averageOf(data.response),
+      avgFulfillHours: averageOf(data.fulfill),
+      fastestFulfillHours: data.fulfill.length > 0 ? Math.min(...data.fulfill) : null,
+      slowestFulfillHours: data.fulfill.length > 0 ? Math.max(...data.fulfill) : null,
+    }))
+    .sort((a, b) => b.fulfilledCount - a.fulfilledCount || b.ordersHandled - a.ordersHandled);
+
+  return {
+    measuredFulfilledCount: fulfillHoursList.length,
+    measuredResponseCount: responseHoursList.length,
+    avgFirstResponseHours: averageOf(responseHoursList),
+    medianFirstResponseHours: medianOf(responseHoursList),
+    avgFulfillHours: averageOf(fulfillHoursList),
+    medianFulfillHours: medianOf(fulfillHoursList),
+    within24hPct:
+      fulfillHoursList.length > 0 ? Math.round((within24hCount / fulfillHoursList.length) * 100) : 0,
+    buckets,
+    byRegion: regions.map((region) => {
+      const entry = regionMap.get(region);
+      return {
+        region,
+        fulfilledCount: entry?.fulfilledCount || 0,
+        avgFulfillHours: entry ? averageOf(entry.fulfill) : null,
+        avgFirstResponseHours: entry ? averageOf(entry.response) : null,
+      };
+    }),
+    byAgent,
+    slowestOpen: slowestOpen.sort((a, b) => b.waitingHours - a.waitingHours).slice(0, 8),
+  };
+}

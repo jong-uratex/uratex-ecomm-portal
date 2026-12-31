@@ -4,10 +4,27 @@ export type TrafficHitType =
   | 'login_success'
   | 'login_failed'
   | 'login_blocked'
+  | 'login_throttled'
   | 'blocked_ip'
   | 'webhook_ok'
   | 'webhook_rejected'
+  | 'session_revoked'
   | 'admin_action';
+
+export interface ActiveSessionView {
+  sessionId: string;
+  userId: string;
+  email: string;
+  fullName: string;
+  role: string;
+  createdAt: string;
+  expiresAt: string;
+  ip: string;
+  country: string;
+  city: string;
+  userAgent: string;
+  isCurrent: boolean;
+}
 
 export type AuditSeverity = 'info' | 'warning' | 'critical';
 export type AuditCategory = 'auth' | 'rbac' | 'firewall' | 'shopify' | 'security';
@@ -180,4 +197,49 @@ export async function clearLiveTrafficLog(): Promise<{
     traffic: data?.traffic || [],
     auditLog: data?.auditLog || [],
   };
+}
+
+export async function fetchActiveSessions(): Promise<{
+  d1Bound: boolean;
+  sessions: ActiveSessionView[];
+}> {
+  const res = await authFetch('/api/security/sessions');
+  const data = await readJson<{
+    d1Bound?: boolean;
+    sessions?: ActiveSessionView[];
+    error?: string;
+  }>(res);
+  if (!res.ok || data?.error) {
+    throw new Error(data?.error || 'Unable to load active sessions.');
+  }
+  return {
+    d1Bound: Boolean(data?.d1Bound),
+    sessions: Array.isArray(data?.sessions) ? data.sessions : [],
+  };
+}
+
+export async function revokeSession(sessionId: string): Promise<ActiveSessionView[]> {
+  const res = await authFetch('/api/security/sessions', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ action: 'revoke_session', sessionId }),
+  });
+  const data = await readJson<{ sessions?: ActiveSessionView[]; error?: string }>(res);
+  if (!res.ok || data?.error) {
+    throw new Error(data?.error || 'Unable to revoke session.');
+  }
+  return Array.isArray(data?.sessions) ? data.sessions : [];
+}
+
+export async function revokeUserSessions(userId: string): Promise<ActiveSessionView[]> {
+  const res = await authFetch('/api/security/sessions', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ action: 'revoke_user_sessions', userId }),
+  });
+  const data = await readJson<{ sessions?: ActiveSessionView[]; error?: string }>(res);
+  if (!res.ok || data?.error) {
+    throw new Error(data?.error || 'Unable to revoke user sessions.');
+  }
+  return Array.isArray(data?.sessions) ? data.sessions : [];
 }

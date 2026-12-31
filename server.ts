@@ -6,6 +6,7 @@ import { fileURLToPath } from 'url';
 import {
   buildPublicCredentialsStatus,
   getShopifyConfig,
+  hasReadAllOrdersScope,
   normalizeShopifyOrder,
   normalizeShopifyOrderEvent,
   normalizeShopifyProductVariants,
@@ -17,6 +18,7 @@ import {
   SAFE_SKU_REGEX,
   sanitizeCancelBody,
   sanitizeFulfillmentBody,
+  sanitizeIsoDateParam,
   sanitizeOrderPatchBody,
   sanitizeRefundBody,
   ShopifyConfig,
@@ -601,6 +603,137 @@ function createApp() {
     }
 
     res.status(400).json({ error: 'Unsupported security action.' });
+  });
+
+  app.patch('/api/auth/profile', async (req: Request, res: Response) => {
+    const auth = await requireExpressAuth(req, res);
+    if (!auth) return;
+    const body = (req.body && typeof req.body === 'object' ? req.body : {}) as {
+      fullName?: unknown;
+      email?: unknown;
+    };
+    const stored = memoryUsers.get(auth.user.id);
+    if (!stored) {
+      res.status(404).json({ error: 'Account not found.' });
+      return;
+    }
+    const nextFullName =
+      typeof body.fullName === 'string' ? body.fullName.trim().slice(0, 120) : stored.fullName;
+    const nextEmail =
+      typeof body.email === 'string' && body.email.trim()
+        ? body.email.trim().toLowerCase()
+        : stored.email;
+    if (nextFullName.length < 2) {
+      res.status(400).json({ error: 'Full name must be at least 2 characters.' });
+      return;
+    }
+    if (!nextEmail || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(nextEmail)) {
+      res.status(400).json({ error: 'Please enter a valid email address.' });
+      return;
+    }
+    if (nextEmail !== stored.email) {
+      const clash = Array.from(memoryUsers.values()).find(
+        (u) => u.email === nextEmail && u.id !== stored.id
+      );
+      if (clash) {
+        res.status(409).json({ error: 'Another account already uses that email address.' });
+        return;
+      }
+    }
+    const nowIso = new Date().toISOString();
+    const updated = { ...stored, fullName: nextFullName, email: nextEmail, updatedAt: nowIso };
+    memoryUsers.set(stored.id, updated);
+    res.json({
+      updated: true,
+      user: toPublicUser(updated, memoryRbacConfig),
+      message: 'Your account details have been updated.',
+    });
+  });
+
+  app.get('/api/security/sessions', async (req: Request, res: Response) => {
+    const auth = await requireExpressAuth(req, res, 'users:manage');
+    if (!auth) return;
+    const currentPrefix = auth.tokenHash.slice(0, 16);
+    const sessions = Array.from(memorySessions.entries())
+      .filter(([, sess]) => sess.expiresAt > Date.now())
+      .map(([hash, sess]) => {
+        const user = memoryUsers.get(sess.userId);
+        return {
+          sessionId: hash.slice(0, 16),
+          userId: sess.userId,
+          email: user?.email || 'unknown',
+          fullName: user?.fullName || 'Unknown User',
+          role: user?.role || 'viewer',
+          createdAt: new Date(sess.expiresAt - 1000 * 60 * 60 * 24).toISOString(),
+          expiresAt: new Date(sess.expiresAt).toISOString(),
+          ip: '127.0.0.1',
+          country: 'PH',
+          city: 'Local Preview',
+          userAgent: String(req.headers['user-agent'] || ''),
+          isCurrent: hash.slice(0, 16) === currentPrefix,
+        };
+      });
+    res.json({ d1Bound: false, sessions });
+  });
+
+  app.post('/api/security/sessions', async (req: Request, res: Response) => {
+    const auth = await requireExpressAuth(req, res, 'users:manage');
+    if (!auth) return;
+    const body = (req.body && typeof req.body === 'object' ? req.body : {}) as {
+      action?: unknown;
+      sessionId?: unknown;
+      userId?: unknown;
+    };
+    const action = typeof body.action === 'string' ? body.action : '';
+    const currentPrefix = auth.tokenHash.slice(0, 16);
+    if (action === 'revoke_session' && typeof body.sessionId === 'string') {
+      const target = body.sessionId.trim().toLowerCase();
+      for (const hash of Array.from(memorySessions.keys())) {
+        if (hash.slice(0, 16) === target) memorySessions.delete(hash);
+      }
+    } else if (action === 'revoke_user_sessions' && typeof body.userId === 'string') {
+      const keep = body.userId === auth.user.id ? currentPrefix : null;
+      for (const [hash, sess] of Array.from(memorySessions.entries())) {
+        if (sess.userId === body.userId && (!keep || hash.slice(0, 16) !== keep)) {
+          memorySessions.delete(hash);
+        }
+      }
+    } else {
+      res.status(400).json({ error: 'Unsupported session action.' });
+      return;
+    }
+    const sessions = Array.from(memorySessions.entries())
+      .filter(([, sess]) => sess.expiresAt > Date.now())
+      .map(([hash, sess]) => {
+        const user = memoryUsers.get(sess.userId);
+        return {
+          sessionId: hash.slice(0, 16),
+          userId: sess.userId,
+          email: user?.email || 'unknown',
+          fullName: user?.fullName || 'Unknown User',
+          role: user?.role || 'viewer',
+          createdAt: new Date(sess.expiresAt - 1000 * 60 * 60 * 24).toISOString(),
+          expiresAt: new Date(sess.expiresAt).toISOString(),
+          ip: '127.0.0.1',
+          country: 'PH',
+          city: 'Local Preview',
+          userAgent: String(req.headers['user-agent'] || ''),
+          isCurrent: hash.slice(0, 16) === currentPrefix,
+        };
+      });
+    res.json({ ok: true, sessions });
+  });
+
+  app.get('/api/shopify/webhooks/log', async (req: Request, res: Response) => {
+    const auth = await requireExpressAuth(req, res, 'settings:view');
+    if (!auth) return;
+    res.json({ d1Bound: false, events: [], summary: { total: 0, synced: 0, failed: 0, ignored: 0 } });
+  });
+
+  app.post('/api/shopify/webhooks/retry', async (req: Request, res: Response) => {
+    const auth = await requireExpressAuth(req, res, 'shopify:credentials');
+    if (!auth) return;
+    res.json({ ok: true, retried: 0, succeeded: 0, failed: 0, results: [] });
   });
 
   app.get('/api/users', async (req: Request, res: Response) => {
@@ -1284,12 +1417,16 @@ function createApp() {
       resource?: unknown;
       pageInfo?: unknown;
       limit?: unknown;
+      createdAtMin?: unknown;
+      createdAtMax?: unknown;
     };
     const resource =
       body.resource === 'orders' || body.resource === 'products' ? body.resource : 'both';
     const rawLimit = Number(body.limit);
     const limit = Number.isFinite(rawLimit) ? Math.min(250, Math.max(1, Math.round(rawLimit))) : 250;
     const pageInfo = typeof body.pageInfo === 'string' ? body.pageInfo.trim() : '';
+    const createdAtMin = sanitizeIsoDateParam(body.createdAtMin);
+    const createdAtMax = sanitizeIsoDateParam(body.createdAtMax);
 
     if (pageInfo && !SAFE_PAGE_INFO_REGEX.test(pageInfo)) {
       res.status(400).json({ error: 'Invalid Shopify pagination cursor.' });
@@ -1297,11 +1434,19 @@ function createApp() {
     }
 
     const syncedAt = new Date().toISOString();
+    const readAllOrders = hasReadAllOrdersScope(config.tokenScope);
 
     if (resource === 'orders') {
-      const path = pageInfo
-        ? `/orders.json?limit=${limit}&page_info=${encodeURIComponent(pageInfo)}`
-        : `/orders.json?status=any&limit=${limit}`;
+      const params = new URLSearchParams();
+      params.set('limit', String(limit));
+      if (pageInfo) {
+        params.set('page_info', pageInfo);
+      } else {
+        params.set('status', 'any');
+        if (createdAtMin) params.set('created_at_min', createdAtMin);
+        if (createdAtMax) params.set('created_at_max', createdAtMax);
+      }
+      const path = `/orders.json?${params.toString()}`;
       const ordersRes = await shopifyRequest(config, path);
       if (!ordersRes.ok) {
         res
@@ -1321,6 +1466,7 @@ function createApp() {
         orders,
         nextPageInfo,
         hasMore: Boolean(nextPageInfo),
+        hasReadAllOrdersScope: readAllOrders,
         message: `Fetched ${orders.length} orders from ${config.storeDomain}.`,
       });
       return;
@@ -1605,15 +1751,21 @@ function createApp() {
 
     const fulfillment = sanitizeFulfillmentBody(req.body);
     const hasTracking = Boolean(fulfillment.trackingNumber);
+    const isPartialRequest = Boolean(fulfillment.lineItems && fulfillment.lineItems.length > 0);
+    const requestedQtyTotal = isPartialRequest
+      ? fulfillment.lineItems!.reduce((sum, li) => sum + li.quantity, 0)
+      : 0;
 
     if (!config.hasToken) {
       res.json({
         live: false,
         fulfilled: true,
-        fulfillmentStatus: 'Fulfilled',
+        fulfillmentStatus: isPartialRequest ? 'Partially fulfilled' : 'Fulfilled',
         orderId,
         ...fulfillment,
-        message: hasTracking
+        message: isPartialRequest
+          ? `Recorded partial fulfillment (${requestedQtyTotal} item(s)) in workspace.`
+          : hasTracking
           ? `Fulfillment ${fulfillment.trackingNumber} recorded in workspace.`
           : 'Order marked as fulfilled in workspace.',
       });
@@ -1625,8 +1777,15 @@ function createApp() {
       `/orders/${encodeURIComponent(orderId)}/fulfillment_orders.json`
     );
     const fulfillmentOrders =
-      (foRes.data as { fulfillment_orders?: Array<{ id?: number; status?: string }> })?.fulfillment_orders ||
-      [];
+      (
+        foRes.data as {
+          fulfillment_orders?: Array<{
+            id?: number;
+            status?: string;
+            line_items?: Array<{ id?: number; fulfillable_quantity?: number; sku?: string }>;
+          }>;
+        }
+      )?.fulfillment_orders || [];
     const openFo = fulfillmentOrders.find((f) => f.status === 'open' || f.status === 'in_progress');
 
     if (!openFo?.id) {
@@ -1637,8 +1796,39 @@ function createApp() {
       return;
     }
 
+    let foLineItems: Array<{ id: number; quantity: number }> | undefined;
+    let resultStatus: 'Fulfilled' | 'Partially fulfilled' = 'Fulfilled';
+    if (isPartialRequest && Array.isArray(openFo.line_items)) {
+      const qtyBySku = new Map<string, number>();
+      for (const item of fulfillment.lineItems!) {
+        qtyBySku.set(item.sku.toLowerCase(), (qtyBySku.get(item.sku.toLowerCase()) || 0) + item.quantity);
+      }
+      const matched: Array<{ id: number; quantity: number }> = [];
+      let remainingAfter = 0;
+      for (const foItem of openFo.line_items) {
+        const fulfillable = Math.max(0, Number(foItem.fulfillable_quantity || 0));
+        if (!foItem.id || fulfillable <= 0) continue;
+        const skuKey = String(foItem.sku || '').toLowerCase();
+        const want = qtyBySku.get(skuKey) || 0;
+        const take = Math.min(fulfillable, want);
+        if (take > 0) {
+          matched.push({ id: foItem.id, quantity: take });
+          qtyBySku.set(skuKey, want - take);
+        }
+        remainingAfter += fulfillable - take;
+      }
+      if (matched.length > 0) {
+        foLineItems = matched;
+        if (remainingAfter > 0) resultStatus = 'Partially fulfilled';
+      }
+    }
+
     const fulfillmentPayload: Record<string, unknown> = {
-      line_items_by_fulfillment_order: [{ fulfillment_order_id: openFo.id }],
+      line_items_by_fulfillment_order: [
+        foLineItems
+          ? { fulfillment_order_id: openFo.id, fulfillment_order_line_items: foLineItems }
+          : { fulfillment_order_id: openFo.id },
+      ],
       notify_customer: fulfillment.notifyCustomer,
     };
     if (hasTracking) {
@@ -1662,12 +1852,15 @@ function createApp() {
     res.json({
       live: true,
       fulfilled: true,
-      fulfillmentStatus: 'Fulfilled',
+      fulfillmentStatus: resultStatus,
       orderId,
       ...fulfillment,
-      message: hasTracking
-        ? `Fulfillment created on Shopify with tracking ${fulfillment.trackingNumber}.`
-        : 'Order marked as fulfilled on Shopify.',
+      message:
+        resultStatus === 'Partially fulfilled'
+          ? `Partial fulfillment created on Shopify (${requestedQtyTotal} item(s)).`
+          : hasTracking
+          ? `Fulfillment created on Shopify with tracking ${fulfillment.trackingNumber}.`
+          : 'Order marked as fulfilled on Shopify.',
     });
   });
 

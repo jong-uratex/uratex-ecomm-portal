@@ -1,11 +1,13 @@
 import { requireAuth } from '../../_shared/auth';
 import {
   CfPagesContext,
+  hasReadAllOrdersScope,
   jsonResponse,
   normalizeShopifyOrder,
   normalizeShopifyProductVariants,
   resolveShopifyConfig,
   SAFE_PAGE_INFO_REGEX,
+  sanitizeIsoDateParam,
   shopifyRequest,
 } from '../../_shared/shopify';
 
@@ -30,7 +32,13 @@ export const onRequestPost = async (context: CfPagesContext) => {
     });
   }
 
-  let body: { resource?: unknown; pageInfo?: unknown; limit?: unknown } = {};
+  let body: {
+    resource?: unknown;
+    pageInfo?: unknown;
+    limit?: unknown;
+    createdAtMin?: unknown;
+    createdAtMax?: unknown;
+  } = {};
   try {
     const rawText = await context.request.text();
     if (rawText) body = JSON.parse(rawText) as typeof body;
@@ -43,17 +51,27 @@ export const onRequestPost = async (context: CfPagesContext) => {
   const rawLimit = Number(body.limit);
   const limit = Number.isFinite(rawLimit) ? Math.min(250, Math.max(1, Math.round(rawLimit))) : 250;
   const pageInfo = typeof body.pageInfo === 'string' ? body.pageInfo.trim() : '';
+  const createdAtMin = sanitizeIsoDateParam(body.createdAtMin);
+  const createdAtMax = sanitizeIsoDateParam(body.createdAtMax);
 
   if (pageInfo && !SAFE_PAGE_INFO_REGEX.test(pageInfo)) {
     return jsonResponse({ error: 'Invalid Shopify pagination cursor.' }, 400);
   }
 
   const syncedAt = new Date().toISOString();
+  const readAllOrders = hasReadAllOrdersScope(config.tokenScope);
 
   if (resource === 'orders') {
-    const path = pageInfo
-      ? `/orders.json?limit=${limit}&page_info=${encodeURIComponent(pageInfo)}`
-      : `/orders.json?status=any&limit=${limit}`;
+    const params = new URLSearchParams();
+    params.set('limit', String(limit));
+    if (pageInfo) {
+      params.set('page_info', pageInfo);
+    } else {
+      params.set('status', 'any');
+      if (createdAtMin) params.set('created_at_min', createdAtMin);
+      if (createdAtMax) params.set('created_at_max', createdAtMax);
+    }
+    const path = `/orders.json?${params.toString()}`;
     const ordersRes = await shopifyRequest(config, path);
     if (!ordersRes.ok) {
       return jsonResponse(
@@ -73,6 +91,7 @@ export const onRequestPost = async (context: CfPagesContext) => {
       orders,
       nextPageInfo,
       hasMore: Boolean(nextPageInfo),
+      hasReadAllOrdersScope: readAllOrders,
       message: `Fetched ${orders.length} orders from ${config.storeDomain}.`,
     });
   }
@@ -146,6 +165,7 @@ export const onRequestPost = async (context: CfPagesContext) => {
     ordersHasMore: Boolean(ordersRes.nextPageInfo),
     productsNextPageInfo: productsRes.ok ? productsRes.nextPageInfo || null : null,
     productsHasMore: productsRes.ok ? Boolean(productsRes.nextPageInfo) : false,
+    hasReadAllOrdersScope: readAllOrders,
     message,
   });
 };

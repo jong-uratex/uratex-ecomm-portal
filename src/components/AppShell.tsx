@@ -254,7 +254,7 @@ export function AppShell({
             className="flex-1 inline-flex items-center justify-center gap-1.5 px-2 py-1.5 text-[11px] font-medium text-slate-600 hover:text-slate-900 hover:bg-slate-100 rounded-lg transition-colors"
           >
             <KeyRound className="w-3.5 h-3.5" />
-            Password
+            Account
           </button>
           <button
             type="button"

@@ -75,6 +75,26 @@ export interface ShopifyConfig {
   hasToken: boolean;
   accessToken: string;
   webhookSecret: string;
+  tokenScope?: string;
+}
+
+export function hasReadAllOrdersScope(scope?: string | null): boolean | null {
+  const clean = typeof scope === 'string' ? scope.trim() : '';
+  if (!clean) return null;
+  return clean
+    .split(/[\s,]+/)
+    .some((s) => s.toLowerCase() === 'read_all_orders');
+}
+
+export function sanitizeIsoDateParam(raw: unknown): string | null {
+  if (typeof raw !== 'string') return null;
+  const trimmed = raw.trim();
+  if (!/^\d{4}-\d{2}-\d{2}(T\d{2}:\d{2}(:\d{2}(\.\d{1,3})?)?(Z|[+-]\d{2}:\d{2}))?$/.test(trimmed)) {
+    return null;
+  }
+  const parsed = new Date(trimmed);
+  if (Number.isNaN(parsed.getTime())) return null;
+  return parsed.toISOString();
 }
 
 const DEFAULT_STORE_DOMAIN = 'uratex-philippines.myshopify.com';
@@ -467,6 +487,7 @@ export async function resolveShopifyConfig(env: ShopifyEnv): Promise<ShopifyConf
         hasToken: token.length > 0,
         accessToken: token,
         webhookSecret: base.webhookSecret,
+        tokenScope: dbCreds.tokenScope || '',
       };
     }
   } catch {
@@ -1179,13 +1200,33 @@ export function sanitizeFulfillmentBody(input: unknown): {
   trackingNumber: string;
   trackingUrl: string;
   notifyCustomer: boolean;
+  lineItems?: Array<{ sku: string; name?: string; quantity: number }>;
 } {
   const body = (input && typeof input === 'object' ? input : {}) as {
     courier?: unknown;
     trackingNumber?: unknown;
     trackingUrl?: unknown;
     notifyCustomer?: unknown;
+    lineItems?: unknown;
   };
+  let lineItems: Array<{ sku: string; name?: string; quantity: number }> | undefined;
+  if (Array.isArray(body.lineItems)) {
+    const parsed: Array<{ sku: string; name?: string; quantity: number }> = [];
+    for (const raw of body.lineItems.slice(0, 100)) {
+      if (!raw || typeof raw !== 'object') continue;
+      const item = raw as { sku?: unknown; name?: unknown; quantity?: unknown };
+      const qty = Math.floor(Number(item.quantity));
+      if (!Number.isFinite(qty) || qty <= 0 || qty > 10000) continue;
+      const sku = typeof item.sku === 'string' ? item.sku.trim().slice(0, 80) : '';
+      if (!sku) continue;
+      parsed.push({
+        sku,
+        name: typeof item.name === 'string' ? item.name.trim().slice(0, 160) : undefined,
+        quantity: qty,
+      });
+    }
+    if (parsed.length > 0) lineItems = parsed;
+  }
   return {
     courier:
       typeof body.courier === 'string' && body.courier.trim()
@@ -1195,5 +1236,6 @@ export function sanitizeFulfillmentBody(input: unknown): {
       typeof body.trackingNumber === 'string' ? body.trackingNumber.trim().slice(0, 80) : '',
     trackingUrl: validateSafeHttpsUrl(typeof body.trackingUrl === 'string' ? body.trackingUrl : ''),
     notifyCustomer: body.notifyCustomer !== false,
+    ...(lineItems ? { lineItems } : {}),
   };
 }

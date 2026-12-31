@@ -310,3 +310,35 @@ test('normalizeShopifyOrderEvent strips unsafe HTML tags and classifies events',
   assert.equal(ev.message, 'Order confirmation email sent to Lisa.');
 });
 
+test('sanitizeFulfillmentBody validates optional partial lineItems and rejects invalid quantities', () => {
+  const res = sanitizeFulfillmentBody({
+    courier: 'LBC Express',
+    trackingNumber: 'LBC-1234',
+    trackingUrl: 'https://tracking.lbcexpress.com/LBC-1234',
+    lineItems: [
+      { sku: 'URX-OCB-Q60', name: 'Orthocare Balance', quantity: 1.9 },
+      { sku: 'BAD-ZERO', name: 'Zero', quantity: 0 },
+      { sku: 'BAD-NEG', name: 'Neg', quantity: -2 },
+      { sku: '', name: 'No SKU', quantity: 1 },
+    ],
+  });
+  assert.deepEqual(res.lineItems, [
+    { sku: 'URX-OCB-Q60', name: 'Orthocare Balance', quantity: 1 },
+  ]);
+  assert.equal(res.trackingUrl, 'https://tracking.lbcexpress.com/LBC-1234');
+});
+
+test('hasReadAllOrdersScope and sanitizeIsoDateParam validate scopes and date filters safely', async () => {
+  const { hasReadAllOrdersScope, sanitizeIsoDateParam } = await import('./shopify');
+  assert.equal(hasReadAllOrdersScope('read_orders,read_all_orders,read_products'), true);
+  assert.equal(hasReadAllOrdersScope('write_orders,read_customers,read_products'), false);
+  assert.equal(hasReadAllOrdersScope(''), null);
+
+  assert.equal(sanitizeIsoDateParam('2023-01-01'), '2023-01-01T00:00:00.000Z');
+  assert.equal(sanitizeIsoDateParam('2024-06-15T08:30:00Z'), '2024-06-15T08:30:00.000Z');
+  assert.equal(sanitizeIsoDateParam('not-a-date'), null);
+  assert.equal(sanitizeIsoDateParam('2023-01-01&evil=1'), null);
+});
+
+
+

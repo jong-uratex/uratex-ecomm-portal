@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { AppShell } from './components/AppShell';
 import { AnalyticsView } from './components/AnalyticsView';
-import { ChangePasswordModal } from './components/ChangePasswordModal';
+import { UserSettingsModal } from './components/UserSettingsModal';
 import { CustomersView } from './components/CustomersView';
 import { InquiriesView } from './components/InquiriesView';
 import { InventoryView } from './components/InventoryView';
@@ -21,12 +21,15 @@ import {
   InquiryPriority,
   InquiryTicket,
   Order,
+  OrderFulfillmentItem,
+  OrderFulfillmentRecord,
   PortalState,
   PortalView,
   RmaClaim,
   RmaType,
   ShopifyCredentialsStatus,
   ShopifyStatusResponse,
+  TrackingExceptionInfo,
   TransferStatus,
   WarehouseHub,
   WebhookEventSummary,
@@ -98,7 +101,7 @@ import {
 export default function App() {
   const [currentUser, setCurrentUser] = useState<AuthUser | null>(null);
   const [authNotice, setAuthNotice] = useState<string | null>(null);
-  const [showChangePassword, setShowChangePassword] = useState(false);
+  const [showUserSettings, setShowUserSettings] = useState(false);
 
   const [portalState, setPortalState] = useState<PortalState>(() => loadPortalState());
   const [activeView, setActiveView] = useState<PortalView>('overview');
@@ -153,7 +156,7 @@ export default function App() {
     setCredentialsStatus(null);
     setSelectedOrderId(null);
     setSelectedTicketId(null);
-    setShowChangePassword(false);
+    setShowUserSettings(false);
     d1HydratedRef.current = false;
     setActiveView('overview');
     setAuthNotice('You have been signed out.');
@@ -355,7 +358,7 @@ export default function App() {
             ? [
                 ...incomingOrders,
                 ...prev.orders.filter((existing) => !incomingOrderIds.has(existing.id)),
-              ]
+              ].sort((a, b) => (b.createdAt || '').localeCompare(a.createdAt || ''))
             : prev.orders;
 
         let mergedInventory = prev.inventory;
@@ -597,6 +600,7 @@ export default function App() {
         trackingNumber?: string;
         trackingUrl?: string;
         notifyCustomer: boolean;
+        lineItems?: OrderFulfillmentItem[];
       }
     ) => {
       const existing = portalState.orders.find((o) => o.id === orderId);
@@ -605,39 +609,139 @@ export default function App() {
       const actorName = currentUser?.fullName || 'CS Team';
       const res = await fulfillShopifyOrder(existing.shopifyOrderId, payload);
       const nowIso = new Date().toISOString();
-      const trackingDetail = res.trackingNumber
-        ? `Tracking # ${res.trackingNumber} via ${res.courier}${res.live ? ' (Shopify synced)' : ''}`
-        : `Carrier: ${res.courier}${res.live ? ' (Shopify synced)' : ' (workspace)'}`;
+      const requestedMap = new Map<string, number>();
+      if (payload.lineItems && payload.lineItems.length > 0) {
+        for (const li of payload.lineItems) {
+          requestedMap.set(li.sku, (requestedMap.get(li.sku) || 0) + Math.max(0, Math.floor(li.quantity)));
+        }
+      }
+
+      setPortalState((prev) => ({
+        ...prev,
+        orders: prev.orders.map((o) => {
+          if (o.id !== orderId) return o;
+          const fulfilledItems: OrderFulfillmentItem[] = [];
+          const nextItems = o.items.map((item) => {
+            const already = Math.max(0, item.fulfilledQty ?? 0);
+            const remaining = Math.max(0, item.quantity - already);
+            if (remaining === 0) return item;
+            if (requestedMap.size === 0) {
+              fulfilledItems.push({ sku: item.sku, name: item.name, quantity: remaining });
+              return { ...item, fulfilledQty: item.quantity };
+            }
+            const reqQty = requestedMap.get(item.sku) || 0;
+            const addQty = Math.min(remaining, reqQty);
+            if (addQty > 0) {
+              fulfilledItems.push({ sku: item.sku, name: item.name, quantity: addQty });
+              return { ...item, fulfilledQty: already + addQty };
+            }
+            return item;
+          });
+
+          const allFulfilled = nextItems.every((i) => (i.fulfilledQty ?? 0) >= i.quantity);
+          const nextFulfillmentStatus = allFulfilled
+            ? 'Fulfilled'
+            : nextItems.some((i) => (i.fulfilledQty ?? 0) > 0)
+              ? 'Partially fulfilled'
+              : o.fulfillmentStatus || 'Unfulfilled';
+
+          const shipmentRecord: OrderFulfillmentRecord = {
+            id: `ful-${Date.now()}`,
+            createdAt: nowIso,
+            courier: res.courier,
+            trackingNumber: res.trackingNumber || '',
+            trackingUrl: res.trackingUrl || undefined,
+            notifyCustomer: payload.notifyCustomer,
+            fulfilledBy: actorName,
+            items: fulfilledItems.length > 0
+              ? fulfilledItems
+              : o.items.map((i) => ({ sku: i.sku, name: i.name, quantity: i.quantity })),
+          };
+
+          const unitSummary = shipmentRecord.items
+            .map((i) => `${i.quantity}× ${i.sku}`)
+            .join(', ');
+          const trackingDetail = res.trackingNumber
+            ? `${unitSummary} · Tracking # ${res.trackingNumber} via ${res.courier}${res.live ? ' (Shopify synced)' : ''}`
+            : `${unitSummary} · Carrier: ${res.courier}${res.live ? ' (Shopify synced)' : ' (workspace)'}`;
+
+          return {
+            ...o,
+            status: allFulfilled ? 'Shipped' : o.status === 'Pending' ? 'Processing' : o.status,
+            fulfillmentStatus: nextFulfillmentStatus,
+            courier: res.courier,
+            trackingNumber: res.trackingNumber || o.trackingNumber,
+            trackingUrl: res.trackingUrl || o.trackingUrl,
+            items: nextItems,
+            fulfillments: [shipmentRecord, ...(o.fulfillments || [])],
+            trackingHistory: [
+              ...o.trackingHistory,
+              {
+                id: `t-ful-${Date.now()}`,
+                stage: allFulfilled ? 'Fulfillment created' : 'Partial fulfillment created',
+                location: res.courier,
+                timestamp: nowIso,
+                detail: trackingDetail,
+              },
+            ],
+            timeline: [
+              {
+                id: `tl-ful-${Date.now()}`,
+                type: 'fulfillment',
+                message: allFulfilled
+                  ? `${actorName} marked this order as fulfilled.`
+                  : `${actorName} fulfilled ${shipmentRecord.items.reduce((s, i) => s + i.quantity, 0)} item(s) (partial).`,
+                detail: trackingDetail,
+                author: actorName,
+                timestamp: nowIso,
+                source: res.live ? 'shopify' : 'workspace',
+              },
+              ...(o.timeline || []),
+            ],
+          };
+        }),
+      }));
+      notify(res.message);
+    },
+    [portalState.orders, currentUser?.fullName, notify]
+  );
+
+  const handleFlagTrackingException = useCallback(
+    (orderId: string, exception: { code: TrackingExceptionInfo['code']; note: string }) => {
+      const actorName = currentUser?.fullName || 'CS Team';
+      const nowIso = new Date().toISOString();
+      const note = exception.note.trim();
       setPortalState((prev) => ({
         ...prev,
         orders: prev.orders.map((o) =>
           o.id === orderId
             ? {
                 ...o,
-                status: 'Shipped',
-                fulfillmentStatus: 'Fulfilled',
-                courier: res.courier,
-                trackingNumber: res.trackingNumber || o.trackingNumber,
-                trackingUrl: res.trackingUrl || o.trackingUrl,
+                trackingException: {
+                  code: exception.code,
+                  note,
+                  flaggedAt: nowIso,
+                  flaggedBy: actorName,
+                },
                 trackingHistory: [
                   ...o.trackingHistory,
                   {
-                    id: `t-ful-${Date.now()}`,
-                    stage: 'Fulfillment created',
-                    location: res.courier,
+                    id: `t-exc-${Date.now()}`,
+                    stage: `Delivery exception: ${exception.code}`,
+                    location: o.courier,
                     timestamp: nowIso,
-                    detail: trackingDetail,
+                    detail: note || `Flagged by ${actorName}.`,
                   },
                 ],
                 timeline: [
                   {
-                    id: `tl-ful-${Date.now()}`,
-                    type: 'fulfillment',
-                    message: `${actorName} marked this order as fulfilled.`,
-                    detail: trackingDetail,
+                    id: `tl-exc-${Date.now()}`,
+                    type: 'tracking',
+                    message: `${actorName} flagged a delivery exception (${exception.code}).`,
+                    detail: note || undefined,
                     author: actorName,
                     timestamp: nowIso,
-                    source: res.live ? 'shopify' : 'workspace',
+                    source: 'workspace',
                   },
                   ...(o.timeline || []),
                 ],
@@ -645,9 +749,53 @@ export default function App() {
             : o
         ),
       }));
-      notify(res.message);
+      notify(`Flagged ${exception.code} on ${orderId}.`);
     },
-    [portalState.orders, currentUser?.fullName, notify]
+    [currentUser?.fullName, notify]
+  );
+
+  const handleResolveTrackingException = useCallback(
+    (orderId: string) => {
+      const actorName = currentUser?.fullName || 'CS Team';
+      const nowIso = new Date().toISOString();
+      setPortalState((prev) => ({
+        ...prev,
+        orders: prev.orders.map((o) => {
+          if (o.id !== orderId || !o.trackingException) return o;
+          const prevCode = o.trackingException.code;
+          return {
+            ...o,
+            trackingException: {
+              ...o.trackingException,
+              resolvedAt: nowIso,
+            },
+            trackingHistory: [
+              ...o.trackingHistory,
+              {
+                id: `t-exc-res-${Date.now()}`,
+                stage: 'Delivery exception resolved',
+                location: o.courier,
+                timestamp: nowIso,
+                detail: `${prevCode} cleared by ${actorName}.`,
+              },
+            ],
+            timeline: [
+              {
+                id: `tl-exc-res-${Date.now()}`,
+                type: 'tracking',
+                message: `${actorName} resolved the delivery exception (${prevCode}).`,
+                author: actorName,
+                timestamp: nowIso,
+                source: 'workspace',
+              },
+              ...(o.timeline || []),
+            ],
+          };
+        }),
+      }));
+      notify(`Resolved delivery exception on ${orderId}.`);
+    },
+    [currentUser?.fullName, notify]
   );
 
   const handleRefundOrder = useCallback(
@@ -916,32 +1064,97 @@ export default function App() {
       updates: Partial<Pick<InquiryTicket, 'status' | 'priority' | 'assignee'>>
     ) => {
       const nowIso = new Date().toISOString();
-      setPortalState((prev) => ({
-        ...prev,
-        inquiries: prev.inquiries.map((t) => {
-          if (t.id !== ticketId) return t;
-          const nextStatus = updates.status ?? t.status;
-          return {
-            ...t,
-            ...updates,
-            updatedAt: nowIso,
-            resolvedAt: nextStatus === 'Resolved' ? t.resolvedAt || nowIso : undefined,
-          };
-        }),
-      }));
+      const actorName = currentUser?.fullName || 'CS Team';
+      setPortalState((prev) => {
+        const target = prev.inquiries.find((t) => t.id === ticketId);
+        const changes: string[] = [];
+        if (target) {
+          if (updates.status && updates.status !== target.status) changes.push(`status → ${updates.status}`);
+          if (updates.priority && updates.priority !== target.priority) changes.push(`priority → ${updates.priority}`);
+          if (updates.assignee && updates.assignee !== target.assignee) changes.push(`assignee → ${updates.assignee}`);
+        }
+        return {
+          ...prev,
+          inquiries: prev.inquiries.map((t) => {
+            if (t.id !== ticketId) return t;
+            const nextStatus = updates.status ?? t.status;
+            return {
+              ...t,
+              ...updates,
+              updatedAt: nowIso,
+              resolvedAt: nextStatus === 'Resolved' ? t.resolvedAt || nowIso : undefined,
+            };
+          }),
+          orders:
+            target?.orderId && changes.length > 0
+              ? prev.orders.map((o) =>
+                  o.id === target.orderId
+                    ? {
+                        ...o,
+                        timeline: [
+                          {
+                            id: `tl-inq-${Date.now()}-${ticketId}`,
+                            type: 'inquiry' as const,
+                            message: `Support ticket ${ticketId} updated.`,
+                            detail: `${changes.join(' · ')} (by ${actorName})`,
+                            author: actorName,
+                            timestamp: nowIso,
+                            source: 'workspace' as const,
+                          },
+                          ...(o.timeline || []),
+                        ],
+                      }
+                    : o
+                )
+              : prev.orders,
+        };
+      });
       notify(`Updated ticket ${ticketId}.`);
     },
-    [notify]
+    [currentUser?.fullName, notify]
   );
 
   const handleAutoEscalateOverdue = useCallback(() => {
     const nowIso = new Date().toISOString();
     const result = autoEscalateOverdueTickets(portalState.inquiries, nowIso, 'SLA Watchdog');
     if (result.escalatedCount > 0) {
-      setPortalState((prev) => ({
-        ...prev,
-        inquiries: autoEscalateOverdueTickets(prev.inquiries, nowIso, 'SLA Watchdog').updatedInquiries,
-      }));
+      setPortalState((prev) => {
+        const escalated = autoEscalateOverdueTickets(prev.inquiries, nowIso, 'SLA Watchdog');
+        const prevPriority = new Map(prev.inquiries.map((t) => [t.id, t.priority]));
+        const escalatedOrderNotes = new Map<string, string[]>();
+        for (const t of escalated.updatedInquiries) {
+          if (t.orderId && prevPriority.get(t.id) !== t.priority && t.priority === 'Urgent') {
+            const list = escalatedOrderNotes.get(t.orderId) || [];
+            list.push(t.id);
+            escalatedOrderNotes.set(t.orderId, list);
+          }
+        }
+        return {
+          ...prev,
+          inquiries: escalated.updatedInquiries,
+          orders:
+            escalatedOrderNotes.size > 0
+              ? prev.orders.map((o) => {
+                  const ids = escalatedOrderNotes.get(o.id);
+                  if (!ids) return o;
+                  return {
+                    ...o,
+                    timeline: [
+                      {
+                        id: `tl-inq-esc-${Date.now()}-${o.id}`,
+                        type: 'inquiry' as const,
+                        message: `Ticket ${ids.join(', ')} auto-escalated to Urgent (SLA breach).`,
+                        author: 'SLA Watchdog',
+                        timestamp: nowIso,
+                        source: 'workspace' as const,
+                      },
+                      ...(o.timeline || []),
+                    ],
+                  };
+                })
+              : prev.orders,
+        };
+      });
     }
     notify(
       result.escalatedCount > 0
@@ -953,22 +1166,49 @@ export default function App() {
   const handleSendTicketMessage = useCallback(
     (ticketId: string, role: 'agent' | 'internal', senderName: string, body: string) => {
       const nowIso = new Date().toISOString();
-      setPortalState((prev) => ({
-        ...prev,
-        inquiries: prev.inquiries.map((t) =>
-          t.id === ticketId
-            ? {
-                ...t,
-                status: role === 'agent' && t.status === 'Open' ? 'In Progress' : t.status,
-                updatedAt: nowIso,
-                messages: [
-                  ...t.messages,
-                  { id: `m-${Date.now()}`, senderName, senderRole: role, body, createdAt: nowIso },
-                ],
-              }
-            : t
-        ),
-      }));
+      setPortalState((prev) => {
+        const target = prev.inquiries.find((t) => t.id === ticketId);
+        return {
+          ...prev,
+          inquiries: prev.inquiries.map((t) =>
+            t.id === ticketId
+              ? {
+                  ...t,
+                  status: role === 'agent' && t.status === 'Open' ? 'In Progress' : t.status,
+                  updatedAt: nowIso,
+                  messages: [
+                    ...t.messages,
+                    { id: `m-${Date.now()}`, senderName, senderRole: role, body, createdAt: nowIso },
+                  ],
+                }
+              : t
+          ),
+          orders: target?.orderId
+            ? prev.orders.map((o) =>
+                o.id === target.orderId
+                  ? {
+                      ...o,
+                      timeline: [
+                        {
+                          id: `tl-inq-msg-${Date.now()}-${ticketId}`,
+                          type: 'inquiry' as const,
+                          message:
+                            role === 'internal'
+                              ? `Internal note added on ticket ${ticketId}.`
+                              : `${senderName} replied to customer on ticket ${ticketId}.`,
+                          detail: body.slice(0, 180),
+                          author: senderName,
+                          timestamp: nowIso,
+                          source: 'workspace' as const,
+                        },
+                        ...(o.timeline || []),
+                      ],
+                    }
+                  : o
+              )
+            : prev.orders,
+        };
+      });
       notify(role === 'internal' ? `Internal note saved on ${ticketId}.` : `Reply sent on ${ticketId}.`);
     },
     [notify]
@@ -1015,6 +1255,27 @@ export default function App() {
       setPortalState((prev) => ({
         ...prev,
         inquiries: [ticket, ...prev.inquiries],
+        orders: draft.orderId
+          ? prev.orders.map((o) =>
+              o.id === draft.orderId
+                ? {
+                    ...o,
+                    timeline: [
+                      {
+                        id: `tl-inq-new-${Date.now()}`,
+                        type: 'inquiry' as const,
+                        message: `Support ticket ${ticket.id} opened (${ticket.category}).`,
+                        detail: `${ticket.subject} · Priority: ${ticket.priority}`,
+                        author: ticket.assignee,
+                        timestamp: nowIso,
+                        source: 'workspace' as const,
+                      },
+                      ...(o.timeline || []),
+                    ],
+                  }
+                : o
+            )
+          : prev.orders,
       }));
       setSelectedTicketId(ticket.id);
       notify(`Created ticket ${ticket.id}.`);
@@ -1054,6 +1315,25 @@ export default function App() {
       setPortalState((prev) => ({
         ...prev,
         rmaClaims: [newRma, ...prev.rmaClaims],
+        orders: prev.orders.map((o) =>
+          o.id === draft.orderId
+            ? {
+                ...o,
+                timeline: [
+                  {
+                    id: `tl-rma-new-${Date.now()}`,
+                    type: 'rma' as const,
+                    message: `${newRma.id} opened (${newRma.type}).`,
+                    detail: `${newRma.productName} · ${newRma.reason}`,
+                    author: newRma.assignee,
+                    timestamp: nowIso,
+                    source: 'workspace' as const,
+                  },
+                  ...(o.timeline || []),
+                ],
+              }
+            : o
+        ),
       }));
       notify(`Logged ${newRma.id} for order ${newRma.orderId}.`);
     },
@@ -1066,15 +1346,168 @@ export default function App() {
       updates: Partial<Pick<RmaClaim, 'status' | 'pickupDate' | 'replacementTracking' | 'resolutionNotes' | 'assignee'>>
     ) => {
       const nowIso = new Date().toISOString();
-      setPortalState((prev) => ({
-        ...prev,
-        rmaClaims: prev.rmaClaims.map((r) =>
-          r.id === rmaId ? { ...r, ...updates, updatedAt: nowIso } : r
-        ),
-      }));
+      const actorName = currentUser?.fullName || 'CS Team';
+      setPortalState((prev) => {
+        const target = prev.rmaClaims.find((r) => r.id === rmaId);
+        const detailParts: string[] = [];
+        if (updates.status) detailParts.push(`Status → ${updates.status}`);
+        if (updates.pickupDate) detailParts.push(`Pickup: ${updates.pickupDate}`);
+        if (updates.replacementTracking) detailParts.push(`Replacement tracking: ${updates.replacementTracking}`);
+        if (updates.resolutionNotes) detailParts.push(updates.resolutionNotes);
+        return {
+          ...prev,
+          rmaClaims: prev.rmaClaims.map((r) =>
+            r.id === rmaId ? { ...r, ...updates, updatedAt: nowIso } : r
+          ),
+          orders: target
+            ? prev.orders.map((o) =>
+                o.id === target.orderId
+                  ? {
+                      ...o,
+                      timeline: [
+                        {
+                          id: `tl-rma-upd-${Date.now()}-${rmaId}`,
+                          type: 'rma' as const,
+                          message: `${rmaId} updated${updates.status ? ` to ${updates.status}` : ''}.`,
+                          detail: detailParts.join(' · ') || undefined,
+                          author: actorName,
+                          timestamp: nowIso,
+                          source: 'workspace' as const,
+                        },
+                        ...(o.timeline || []),
+                      ],
+                    }
+                  : o
+              )
+            : prev.orders,
+        };
+      });
       notify(`Updated ${rmaId}${updates.status ? ` → ${updates.status}` : ''}.`);
     },
-    [notify]
+    [currentUser?.fullName, notify]
+  );
+
+  const handleCreateReplacementOrder = useCallback(
+    (rma: RmaClaim) => {
+      if (rma.replacementOrderId) {
+        setSelectedOrderId(rma.replacementOrderId);
+        setActiveView('orders');
+        return;
+      }
+      const original = portalState.orders.find((o) => o.id === rma.orderId);
+      const actorName = currentUser?.fullName || 'CS Team';
+      const nowIso = new Date().toISOString();
+      const nextNum = 10483 + portalState.orders.length;
+      const replacementId = `#URX-RPL-${nextNum}`;
+
+      const replacementOrder: Order = {
+        id: replacementId,
+        shopifyOrderId: `rpl-${Date.now()}`,
+        customerName: rma.customerName,
+        customerEmail: rma.customerEmail,
+        customerPhone: original?.customerPhone || '',
+        createdAt: nowIso,
+        totalPhp: 0,
+        subtotalPhp: 0,
+        shippingFeePhp: 0,
+        taxPhp: 0,
+        refundedPhp: 0,
+        refunds: [],
+        paymentMethod: 'Warranty Replacement',
+        paymentStatus: 'paid',
+        status: 'Processing',
+        fulfillmentStatus: 'Unfulfilled',
+        salesChannel: 'RMA Replacement',
+        shippingAddress: original?.shippingAddress || 'Verify shipping address with customer',
+        city: original?.city || 'Quezon City',
+        region: original?.region || 'Metro Manila',
+        courier: original?.courier || 'Uratex Dedicated Fleet',
+        trackingNumber: '',
+        eta: 'Pending replacement dispatch',
+        items: [
+          {
+            sku: rma.sku,
+            name: rma.productName,
+            variant: 'Warranty Replacement',
+            quantity: 1,
+            fulfilledQty: 0,
+            unitPricePhp: 0,
+          },
+        ],
+        notes: [
+          {
+            id: `n-rpl-${Date.now()}`,
+            author: actorName,
+            body: `₱0 warranty replacement generated from ${rma.id} (original order ${rma.orderId}).`,
+            createdAt: nowIso,
+          },
+        ],
+        tags: ['Warranty Replacement', rma.id],
+        replacementForOrderId: rma.orderId,
+        timeline: [
+          {
+            id: `tl-rpl-new-${Date.now()}`,
+            type: 'rma',
+            message: `${actorName} created ₱0 replacement order from ${rma.id}.`,
+            detail: `Original order: ${rma.orderId} · Item: ${rma.sku}`,
+            author: actorName,
+            timestamp: nowIso,
+            source: 'workspace',
+          },
+        ],
+        trackingHistory: [
+          {
+            id: `t-rpl-${Date.now()}`,
+            stage: 'Replacement order created',
+            location: 'Uratex Ecomm Portal',
+            timestamp: nowIso,
+            detail: `Linked to ${rma.id} / ${rma.orderId}`,
+          },
+        ],
+        source: 'workspace',
+      };
+
+      setPortalState((prev) => ({
+        ...prev,
+        orders: [
+          replacementOrder,
+          ...prev.orders.map((o) =>
+            o.id === rma.orderId
+              ? {
+                  ...o,
+                  timeline: [
+                    {
+                      id: `tl-rma-rpl-${Date.now()}`,
+                      type: 'rma' as const,
+                      message: `Created replacement order ${replacementId} for ${rma.id}.`,
+                      detail: `${rma.productName} (₱0 warranty replacement)`,
+                      author: actorName,
+                      timestamp: nowIso,
+                      source: 'workspace' as const,
+                    },
+                    ...(o.timeline || []),
+                  ],
+                }
+              : o
+          ),
+        ],
+        rmaClaims: prev.rmaClaims.map((r) =>
+          r.id === rma.id
+            ? {
+                ...r,
+                status: 'Replacement Dispatched',
+                replacementOrderId: replacementId,
+                updatedAt: nowIso,
+              }
+            : r
+        ),
+      }));
+
+      setSelectedOrderId(replacementId);
+      setActiveView('orders');
+      notify(`Created replacement order ${replacementId} for ${rma.id}.`);
+    },
+    [portalState.orders, currentUser?.fullName, notify]
   );
 
   const handleAddCustomerNote = useCallback(
@@ -1376,7 +1809,7 @@ export default function App() {
       onHeaderAction={headerAction.onClick}
       currentUser={currentUser}
       onLogout={() => void handleLogout()}
-      onOpenChangePassword={() => setShowChangePassword(true)}
+      onOpenChangePassword={() => setShowUserSettings(true)}
     >
       {activeView === 'overview' && (
         <OverviewView
@@ -1410,16 +1843,25 @@ export default function App() {
           onAddTimelineComment={handleAddTimelineComment}
           onCancelOrder={handleCancelOrder}
           onCreateOrder={handleCreateOrder}
+          shopifyStatus={shopifyStatus}
+          onOpenSettings={
+            hasPermission(currentUser, 'settings:view')
+              ? () => handleNavigate('settings')
+              : undefined
+          }
         />
       )}
 
       {activeView === 'tracking' && (
         <TrackingView
           orders={portalState.orders}
+          currentUser={currentUser}
           onInspectOrder={(orderId) => {
             setSelectedOrderId(orderId);
             setActiveView('orders');
           }}
+          onFlagException={handleFlagTrackingException}
+          onResolveException={handleResolveTrackingException}
         />
       )}
 
@@ -1447,6 +1889,10 @@ export default function App() {
           orders={portalState.orders}
           onCreateRma={handleCreateRma}
           onUpdateRma={handleUpdateRma}
+          onCreateReplacementOrder={handleCreateReplacementOrder}
+          canCreateReplacement={
+            hasPermission(currentUser, 'orders:edit') || hasPermission(currentUser, 'orders:fulfill')
+          }
           onOpenOrder={(orderId) => {
             setSelectedOrderId(orderId);
             setActiveView('orders');
@@ -1493,6 +1939,10 @@ export default function App() {
           inquiries={portalState.inquiries}
           inventory={portalState.inventory}
           rmaClaims={portalState.rmaClaims}
+          onInspectOrder={(orderId) => {
+            setSelectedOrderId(orderId);
+            setActiveView('orders');
+          }}
         />
       )}
 
@@ -1534,12 +1984,16 @@ export default function App() {
         />
       )}
     </AppShell>
-    {showChangePassword && (
-      <ChangePasswordModal
-        onClose={() => setShowChangePassword(false)}
-        onSuccess={(msg) => notify(msg)}
-      />
-    )}
+    <UserSettingsModal
+      open={showUserSettings}
+      user={currentUser}
+      onClose={() => setShowUserSettings(false)}
+      onProfileUpdated={(updatedUser, msg) => {
+        setCurrentUser(updatedUser);
+        notify(msg);
+      }}
+      onPasswordUpdated={(msg) => notify(msg)}
+    />
     </>
   );
 }

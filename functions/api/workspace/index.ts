@@ -113,10 +113,20 @@ export const onRequestGet = async (context: CfPagesContext) => {
     const snapshotAudits = Array.isArray(parsed.auditSessions) ? parsed.auditSessions : [];
 
     if (tableCounts.ordersCount > snapshotOrders.length) {
-      const sqlOrders = await context.env.DB.prepare(
-        'SELECT payload_json, updated_at FROM orders ORDER BY created_at DESC LIMIT 500'
-      ).all<{ payload_json: string; updated_at: string }>();
-      parsed.orders = mergeOrdersWithSqlRows(snapshotOrders, sqlOrders.results || []);
+      const allSqlOrders: Array<{ payload_json: string; updated_at: string }> = [];
+      const PAGE = 1000;
+      const MAX_PAGES = 60;
+      for (let i = 0; i < MAX_PAGES; i += 1) {
+        const batch = await context.env.DB.prepare(
+          'SELECT payload_json, updated_at FROM orders ORDER BY created_at DESC LIMIT ? OFFSET ?'
+        )
+          .bind(PAGE, i * PAGE)
+          .all<{ payload_json: string; updated_at: string }>();
+        const rows = batch.results || [];
+        allSqlOrders.push(...rows);
+        if (rows.length < PAGE) break;
+      }
+      parsed.orders = mergeOrdersWithSqlRows(snapshotOrders, allSqlOrders);
     }
 
     const needsTableBackfill =
@@ -194,7 +204,7 @@ export const onRequestPut = async (context: CfPagesContext) => {
     if (rawOrdersLength > INLINE_ORDER_BYTES_THRESHOLD || orders.length > 100) {
       const orderPack = chunkRecordsByJsonBytes(orders, {
         maxBytes: DEFAULT_MAX_CHUNK_BYTES,
-        maxItems: 100,
+        maxItems: 250,
         maxChunks: MAX_ORDER_CHUNKS,
       });
       ordersChunkCount = orderPack.chunks.length;

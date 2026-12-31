@@ -9,6 +9,7 @@ import {
   WebhookEventSummary,
 } from '../types/portal';
 import { formatDateTime } from '../utils/portalLogic';
+import { fetchWebhookLog, retryWebhookEvent, WebhookLogSummary } from '../utils/shopifyApi';
 import { SampleDataSummary } from '../utils/storage';
 
 interface SettingsViewProps {
@@ -76,6 +77,60 @@ export function SettingsView({
   const [body, setBody] = useState('');
   const [confirmRemoveSample, setConfirmRemoveSample] = useState(false);
   const [confirmReset, setConfirmReset] = useState(false);
+  const [webhookLog, setWebhookLog] = useState<WebhookEventSummary[]>(webhookEvents);
+  const [webhookSummary, setWebhookSummary] = useState<WebhookLogSummary>({
+    total: webhookEvents.length,
+    synced: webhookEvents.filter((e) => e.status !== 'failed').length,
+    failed: webhookEvents.filter((e) => e.status === 'failed').length,
+    ignored: 0,
+  });
+  const [webhookFilter, setWebhookFilter] = useState<'all' | 'failed' | 'synced'>('all');
+  const [retryingId, setRetryingId] = useState<string | null>(null);
+  const [webhookFeedback, setWebhookFeedback] = useState<string | null>(null);
+
+  const loadWebhookLog = async () => {
+    try {
+      const res = await fetchWebhookLog();
+      if (res.events.length > 0 || res.d1Bound) {
+        setWebhookLog(res.events);
+        setWebhookSummary(res.summary);
+      }
+    } catch {
+      // Keep prop fallback
+    }
+  };
+
+  useEffect(() => {
+    setWebhookLog(webhookEvents);
+  }, [webhookEvents]);
+
+  useEffect(() => {
+    if (d1Bound) {
+      void loadWebhookLog();
+    }
+  }, [d1Bound]);
+
+  const handleRetryWebhook = async (id?: string) => {
+    setRetryingId(id || 'all');
+    setWebhookFeedback(null);
+    try {
+      const res = await retryWebhookEvent(id ? { id } : { retryAllFailed: true });
+      setWebhookFeedback(
+        `Retried ${res.retried} event(s): ${res.succeeded} synced, ${res.failed} failed.`
+      );
+      await loadWebhookLog();
+    } catch (err) {
+      setWebhookFeedback(err instanceof Error ? err.message : 'Unable to retry webhook.');
+    } finally {
+      setRetryingId(null);
+    }
+  };
+
+  const visibleWebhookLog = webhookLog.filter((ev) => {
+    if (webhookFilter === 'failed') return ev.status === 'failed';
+    if (webhookFilter === 'synced') return ev.status !== 'failed';
+    return true;
+  });
 
   useEffect(() => {
     if (!credentialsStatus) return;
@@ -279,10 +334,23 @@ export function SettingsView({
         </div>
 
         {credentialsStatus?.tokenScope && (
-          <p className="text-xs text-slate-600">
-            Granted scopes:{' '}
-            <span className="font-mono text-slate-800 break-all">{credentialsStatus.tokenScope}</span>
-          </p>
+          <div className="space-y-2">
+            <p className="text-xs text-slate-600">
+              Granted scopes:{' '}
+              <span className="font-mono text-slate-800 break-all">{credentialsStatus.tokenScope}</span>
+            </p>
+            {credentialsStatus.hasAccessToken &&
+              !/\bread_all_orders\b/i.test(credentialsStatus.tokenScope) && (
+                <div className="px-3.5 py-2.5 bg-amber-50 border border-amber-200 rounded-lg text-xs text-amber-900">
+                  <p className="font-semibold">Missing <span className="font-mono">read_all_orders</span> scope — Shopify is limiting orders to the last 60 days.</p>
+                  <p className="mt-1 text-[11px] text-amber-800 leading-relaxed">
+                    To import your complete 2023, 2024, 2025, and 2026 order history, enable{' '}
+                    <span className="font-mono font-semibold">read_all_orders</span> in your Shopify app configuration, re-install/approve the updated scope, click{' '}
+                    <span className="font-semibold">Generate access token</span> below, and then run <span className="font-semibold">Sync Shopify</span>.
+                  </p>
+                </div>
+              )}
+          </div>
         )}
 
         <div className="px-4 py-3 bg-slate-50 border border-slate-200 rounded-lg flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-xs">
@@ -573,24 +641,109 @@ export function SettingsView({
           </div>
         </div>
 
-        <div className="border border-slate-200 rounded-lg overflow-hidden">
-          <div className="px-4 py-2.5 bg-slate-50 border-b border-slate-200 text-xs font-semibold text-slate-700">
-            Recent received Shopify webhook events
+        {webhookSummary.failed > 0 && (
+          <div className="px-4 py-3 bg-rose-50 border border-rose-200 rounded-lg flex flex-wrap items-center justify-between gap-3 text-xs text-rose-800">
+            <span>
+              <strong>{webhookSummary.failed}</strong> webhook event
+              {webhookSummary.failed === 1 ? '' : 's'} failed to sync into Cloudflare D1 tables.
+            </span>
+            {canManageCredentials && (
+              <button
+                type="button"
+                disabled={retryingId === 'all'}
+                onClick={() => void handleRetryWebhook()}
+                className="px-3 py-1.5 font-semibold text-white bg-rose-700 rounded-md hover:bg-rose-800 disabled:opacity-60"
+              >
+                {retryingId === 'all' ? 'Retrying...' : 'Retry all failed'}
+              </button>
+            )}
           </div>
-          {webhookEvents.length === 0 ? (
+        )}
+
+        {webhookFeedback && (
+          <p className="text-xs text-slate-700 bg-slate-50 border border-slate-200 rounded-lg px-3 py-2">
+            {webhookFeedback}
+          </p>
+        )}
+
+        <div className="border border-slate-200 rounded-lg overflow-hidden">
+          <div className="px-4 py-2.5 bg-slate-50 border-b border-slate-200 flex flex-wrap items-center justify-between gap-2 text-xs">
+            <span className="font-semibold text-slate-700">
+              Webhook delivery &amp; retry log ({webhookSummary.synced} synced · {webhookSummary.failed} failed)
+            </span>
+            <div className="flex items-center gap-2">
+              {(['all', 'failed', 'synced'] as const).map((tab) => (
+                <button
+                  key={tab}
+                  type="button"
+                  onClick={() => setWebhookFilter(tab)}
+                  className={`px-2 py-1 rounded text-[11px] font-medium capitalize ${
+                    webhookFilter === tab
+                      ? 'bg-white border border-slate-200 text-slate-900'
+                      : 'text-slate-500 hover:text-slate-900'
+                  }`}
+                >
+                  {tab}
+                </button>
+              ))}
+              {d1Bound && (
+                <button
+                  type="button"
+                  onClick={() => void loadWebhookLog()}
+                  className="p-1 text-slate-500 hover:text-slate-800"
+                  aria-label="Refresh webhook log"
+                >
+                  <RefreshCw className="w-3.5 h-3.5" />
+                </button>
+              )}
+            </div>
+          </div>
+          {visibleWebhookLog.length === 0 ? (
             <p className="px-4 py-4 text-xs text-slate-500">
-              No webhook events logged yet. Point Shopify order/fulfillment webhooks to{' '}
-              <span className="font-mono">https://&lt;your-pages-domain&gt;/api/shopify/webhooks</span>.
+              {webhookFilter === 'failed'
+                ? 'No failed webhook events.'
+                : 'No webhook events logged yet. Point Shopify order/fulfillment webhooks to https://<your-pages-domain>/api/shopify/webhooks.'}
             </p>
           ) : (
             <div className="divide-y divide-slate-100 text-xs">
-              {webhookEvents.map((ev) => (
-                <div key={ev.id} className="px-4 py-2.5 flex items-center justify-between gap-4">
-                  <div>
-                    <span className="font-mono font-semibold text-slate-900">{ev.topic}</span>
-                    {ev.orderRef && <span className="text-slate-500 ml-2">Order {ev.orderRef}</span>}
+              {visibleWebhookLog.map((ev) => (
+                <div key={ev.id} className="px-4 py-3 flex flex-wrap items-start justify-between gap-3">
+                  <div className="min-w-0 space-y-0.5">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <span
+                        className={`font-semibold capitalize ${
+                          ev.status === 'failed' ? 'text-rose-700' : 'text-emerald-700'
+                        }`}
+                      >
+                        {ev.status || 'synced'}
+                      </span>
+                      <span className="font-mono font-semibold text-slate-900">{ev.topic}</span>
+                      {ev.orderRef && <span className="text-slate-500">Order {ev.orderRef}</span>}
+                      {Boolean(ev.retryCount && ev.retryCount > 0) && (
+                        <span className="text-[11px] text-slate-500 tabular-nums">
+                          Retries: {ev.retryCount}
+                        </span>
+                      )}
+                    </div>
+                    {ev.errorMessage && (
+                      <p className="text-[11px] text-rose-700">{ev.errorMessage}</p>
+                    )}
                   </div>
-                  <span className="text-slate-500 whitespace-nowrap">{formatDateTime(ev.receivedAt)}</span>
+                  <div className="flex items-center gap-3 shrink-0">
+                    {ev.status === 'failed' && canManageCredentials && (
+                      <button
+                        type="button"
+                        disabled={retryingId === ev.id}
+                        onClick={() => void handleRetryWebhook(ev.id)}
+                        className="font-semibold text-[#0B3B8C] hover:underline disabled:opacity-50"
+                      >
+                        {retryingId === ev.id ? 'Retrying...' : 'Retry'}
+                      </button>
+                    )}
+                    <span className="text-slate-500 whitespace-nowrap">
+                      {formatDateTime(ev.receivedAt)}
+                    </span>
+                  </div>
                 </div>
               ))}
             </div>

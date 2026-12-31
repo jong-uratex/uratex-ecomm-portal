@@ -28,6 +28,8 @@ interface RmaViewProps {
     rmaId: string,
     updates: Partial<Pick<RmaClaim, 'status' | 'pickupDate' | 'replacementTracking' | 'resolutionNotes' | 'assignee'>>
   ) => void;
+  onCreateReplacementOrder?: (rma: RmaClaim) => void;
+  canCreateReplacement?: boolean;
   onOpenOrder: (orderId: string) => void;
 }
 
@@ -53,6 +55,8 @@ export function RmaView({
   orders,
   onCreateRma,
   onUpdateRma,
+  onCreateReplacementOrder,
+  canCreateReplacement = false,
   onOpenOrder,
 }: RmaViewProps) {
   const [statusFilter, setStatusFilter] = useState<RmaStatus | 'All'>('All');
@@ -264,6 +268,8 @@ export function RmaView({
           rma={selectedRma}
           onClose={() => setSelectedRmaId(null)}
           onUpdate={(updates) => onUpdateRma(selectedRma.id, updates)}
+          onCreateReplacementOrder={onCreateReplacementOrder}
+          canCreateReplacement={canCreateReplacement}
           onOpenOrder={onOpenOrder}
         />
       )}
@@ -286,6 +292,8 @@ function RmaDetailDrawer({
   rma,
   onClose,
   onUpdate,
+  onCreateReplacementOrder,
+  canCreateReplacement,
   onOpenOrder,
 }: {
   rma: RmaClaim;
@@ -293,6 +301,8 @@ function RmaDetailDrawer({
   onUpdate: (
     updates: Partial<Pick<RmaClaim, 'status' | 'pickupDate' | 'replacementTracking' | 'resolutionNotes' | 'assignee'>>
   ) => void;
+  onCreateReplacementOrder?: (rma: RmaClaim) => void;
+  canCreateReplacement: boolean;
   onOpenOrder: (orderId: string) => void;
 }) {
   const [status, setStatus] = useState<RmaStatus>(rma.status);
@@ -367,6 +377,24 @@ function RmaDetailDrawer({
               >
                 Advance to {nextStage}
               </button>
+              {rma.status === 'Approved' && !rma.replacementOrderId && canCreateReplacement && onCreateReplacementOrder && (
+                <button
+                  type="button"
+                  onClick={() => onCreateReplacementOrder(rma)}
+                  className="px-3.5 py-2 text-xs font-semibold text-white bg-emerald-700 hover:bg-emerald-800 rounded-lg"
+                >
+                  Create replacement order (₱0)
+                </button>
+              )}
+              {rma.replacementOrderId && (
+                <button
+                  type="button"
+                  onClick={() => onOpenOrder(rma.replacementOrderId!)}
+                  className="px-3 py-2 text-xs font-medium text-[#0B3B8C] bg-blue-50 border border-blue-200 rounded-lg hover:bg-blue-100"
+                >
+                  Open replacement {rma.replacementOrderId}
+                </button>
+              )}
               {rma.status !== 'Denied' && (
                 <button
                   type="button"
