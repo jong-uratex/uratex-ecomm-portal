@@ -18,11 +18,14 @@ import {
 } from 'lucide-react';
 import { IMAGES, STORE_DOMAIN } from '../data/seedData';
 import { AuthUser, PortalView, ShopifyStatusResponse } from '../types/portal';
+import { ANALYTICS_REPORTS, AnalyticsReportId } from '../utils/analyticsReports';
 import { canAccessView, getRoleDisplayLabel, hasPermission } from '../utils/rbac';
 
 interface AppShellProps {
   activeView: PortalView;
   onNavigate: (view: PortalView) => void;
+  activeAnalyticsReport?: AnalyticsReportId;
+  onSelectAnalyticsReport?: (report: AnalyticsReportId) => void;
   openOrdersCount: number;
   openInquiriesCount: number;
   openRmaCount: number;
@@ -105,6 +108,8 @@ const VIEW_TITLES: Record<PortalView, { title: string; subtitle: string }> = {
 export function AppShell({
   activeView,
   onNavigate,
+  activeAnalyticsReport = 'overview',
+  onSelectAnalyticsReport,
   openOrdersCount,
   openInquiriesCount,
   openRmaCount,
@@ -169,30 +174,56 @@ export function AppShell({
           const active = activeView === item.id;
           const badgeCount = countForNav(item.id);
           return (
-            <button
-              key={item.id}
-              type="button"
-              onClick={() => {
-                onNavigate(item.id);
-                setMobileMenuOpen(false);
-              }}
-              aria-current={active ? 'page' : undefined}
-              className={`w-full flex items-center justify-between gap-2 px-3 py-2 text-sm font-medium rounded-lg transition-colors whitespace-nowrap ${
-                active
-                  ? 'bg-[#0B3B8C]/[0.08] text-[#0B3B8C]'
-                  : 'text-slate-600 hover:bg-slate-50 hover:text-slate-900'
-              }`}
-            >
-              <span className="inline-flex items-center gap-2.5 truncate">
-                <Icon className="w-4 h-4 shrink-0" />
-                {item.label}
-              </span>
-              {badgeCount !== null && badgeCount > 0 && (
-                <span className="font-mono text-[11px] font-semibold text-slate-500 tabular-nums">
-                  {badgeCount}
+            <div key={item.id}>
+              <button
+                type="button"
+                onClick={() => {
+                  onNavigate(item.id);
+                  setMobileMenuOpen(false);
+                }}
+                aria-current={active ? 'page' : undefined}
+                className={`w-full flex items-center justify-between gap-2 px-3 py-2 text-sm font-medium rounded-lg transition-colors whitespace-nowrap ${
+                  active
+                    ? 'bg-[#0B3B8C]/[0.08] text-[#0B3B8C]'
+                    : 'text-slate-600 hover:bg-slate-50 hover:text-slate-900'
+                }`}
+              >
+                <span className="inline-flex items-center gap-2.5 truncate">
+                  <Icon className="w-4 h-4 shrink-0" />
+                  {item.label}
                 </span>
+                {badgeCount !== null && badgeCount > 0 && (
+                  <span className="font-mono text-[11px] font-semibold text-slate-500 tabular-nums">
+                    {badgeCount}
+                  </span>
+                )}
+              </button>
+              {item.id === 'analytics' && active && onSelectAnalyticsReport && (
+                <div className="mt-1 ml-5 pl-3 border-l border-slate-200 space-y-0.5">
+                  {ANALYTICS_REPORTS.map((rep) => {
+                    const repActive = activeAnalyticsReport === rep.id;
+                    return (
+                      <button
+                        key={rep.id}
+                        type="button"
+                        onClick={() => {
+                          onSelectAnalyticsReport(rep.id);
+                          setMobileMenuOpen(false);
+                        }}
+                        aria-current={repActive ? 'page' : undefined}
+                        className={`w-full text-left px-2.5 py-1.5 text-xs rounded-md transition-colors truncate ${
+                          repActive
+                            ? 'text-[#0B3B8C] font-semibold bg-[#0B3B8C]/[0.06]'
+                            : 'text-slate-500 hover:text-slate-900 hover:bg-slate-50'
+                        }`}
+                      >
+                        {rep.label}
+                      </button>
+                    );
+                  })}
+                </div>
               )}
-            </button>
+            </div>
           );
         })}
       </nav>
@@ -272,7 +303,16 @@ export function AppShell({
     </div>
   );
 
-  const meta = VIEW_TITLES[activeView];
+  const activeReportMeta =
+    activeView === 'analytics'
+      ? ANALYTICS_REPORTS.find((r) => r.id === activeAnalyticsReport)
+      : undefined;
+  const meta = activeReportMeta
+    ? {
+        title: `Analytics — ${activeReportMeta.label}`,
+        subtitle: activeReportMeta.description,
+      }
+    : VIEW_TITLES[activeView];
 
   return (
     <div className="min-h-screen flex bg-[#F8FAFC] text-slate-900">

@@ -35,6 +35,7 @@ import {
   WebhookEventSummary,
 } from './types/portal';
 import { fetchCurrentUser, fetchRbacConfig, loginWithPassword, logoutSession, setOnUnauthorized } from './utils/authApi';
+import { AnalyticsReportId } from './utils/analyticsReports';
 import { canAccessView, hasPermission, setActiveRbacConfig } from './utils/rbac';
 import {
   applyAuditCommit,
@@ -105,6 +106,7 @@ export default function App() {
 
   const [portalState, setPortalState] = useState<PortalState>(() => loadPortalState());
   const [activeView, setActiveView] = useState<PortalView>('overview');
+  const [activeAnalyticsReport, setActiveAnalyticsReport] = useState<AnalyticsReportId>('overview');
   const [selectedOrderId, setSelectedOrderId] = useState<string | null>(null);
   const [selectedTicketId, setSelectedTicketId] = useState<string | null>(null);
   const [shopifyStatus, setShopifyStatus] = useState<ShopifyStatusResponse | null>(null);
@@ -1795,6 +1797,11 @@ export default function App() {
     <AppShell
       activeView={activeView}
       onNavigate={handleNavigate}
+      activeAnalyticsReport={activeAnalyticsReport}
+      onSelectAnalyticsReport={(report) => {
+        setActiveAnalyticsReport(report);
+        handleNavigate('analytics');
+      }}
       openOrdersCount={kpis.openOrders}
       openInquiriesCount={kpis.openInquiries}
       openRmaCount={openRmaCount}
@@ -1939,6 +1946,9 @@ export default function App() {
           inquiries={portalState.inquiries}
           inventory={portalState.inventory}
           rmaClaims={portalState.rmaClaims}
+          activeReport={activeAnalyticsReport}
+          onSelectReport={setActiveAnalyticsReport}
+          canExport={hasPermission(currentUser, 'analytics:export')}
           onInspectOrder={(orderId) => {
             setSelectedOrderId(orderId);
             setActiveView('orders');
